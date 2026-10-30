@@ -57,8 +57,16 @@ fn mac(code: &str, label: &[u8], host: &Fingerprint, device: &Fingerprint) -> Hm
 pub const HOST_LABEL: &[u8] = b"moreland-pair-host";
 pub const DEVICE_LABEL: &[u8] = b"moreland-pair-device";
 
-pub fn proof(code: &str, label: &[u8], host: &Fingerprint, device: &Fingerprint) -> [u8; PROOF_LEN] {
-    mac(code, label, host, device).finalize().into_bytes().into()
+pub fn proof(
+    code: &str,
+    label: &[u8],
+    host: &Fingerprint,
+    device: &Fingerprint,
+) -> [u8; PROOF_LEN] {
+    mac(code, label, host, device)
+        .finalize()
+        .into_bytes()
+        .into()
 }
 
 /// Constant-time check of a received proof.
@@ -69,7 +77,9 @@ pub fn verify(
     device: &Fingerprint,
     received: &[u8],
 ) -> bool {
-    mac(code, label, host, device).verify_slice(received).is_ok()
+    mac(code, label, host, device)
+        .verify_slice(received)
+        .is_ok()
 }
 
 /// Pair with the tablet at `addr` using the code on its screen, remembering it

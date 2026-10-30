@@ -56,8 +56,9 @@ impl Identity {
     pub fn default_dir() -> Result<PathBuf> {
         let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
             Some(dir) => PathBuf::from(dir),
-            None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
-                .join(".config"),
+            None => {
+                PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".config")
+            }
         };
         Ok(base.join("moreland"))
     }
@@ -202,10 +203,7 @@ pub fn connect(
         .context("selecting TLS versions")?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinVerifier { peer, provider }))
-        .with_client_auth_cert(
-            vec![identity.cert.clone()],
-            identity.key.clone_key().into(),
-        )
+        .with_client_auth_cert(vec![identity.cert.clone()], identity.key.clone_key().into())
         .context("loading the host certificate")?;
 
     let mut tcp = TcpStream::connect_timeout(&addr, timeout)
@@ -300,7 +298,11 @@ mod tests {
             .unwrap()
             .permissions()
             .mode();
-        assert_eq!(mode & 0o077, 0, "private key must not be group/world readable");
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "private key must not be group/world readable"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

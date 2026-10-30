@@ -122,7 +122,10 @@ impl Sender {
 }
 
 /// `Write::write_all_vectored` is still unstable, so advance the slices by hand.
-fn write_all_vectored(writer: &mut (impl Write + ?Sized), slices: &mut [IoSlice<'_>]) -> std::io::Result<()> {
+fn write_all_vectored(
+    writer: &mut (impl Write + ?Sized),
+    slices: &mut [IoSlice<'_>],
+) -> std::io::Result<()> {
     let mut slices = slices;
     while !slices.is_empty() {
         let written = writer.write_vectored(slices)?;

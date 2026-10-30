@@ -12,6 +12,7 @@
 //! disappears. No commands in between.
 
 mod control;
+mod discovery;
 mod inflight;
 mod output;
 mod session;
@@ -46,6 +47,13 @@ enum Command {
     Help,
     /// Talk to the daemon that is already running.
     Control(control::Request),
+    /// Pair with a tablet over Wi-Fi.
+    Pair {
+        code: String,
+        address: Option<std::net::SocketAddr>,
+    },
+    /// List paired tablets.
+    Devices,
 }
 
 /// Parse the command line, rejecting anything not understood.
@@ -64,6 +72,45 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
             ));
         }
         return Ok(Command::Control(request));
+    }
+
+    match args.peek().map(String::as_str) {
+        Some("pair") => {
+            args.next();
+            let mut code = None;
+            let mut address = None;
+            while let Some(arg) = args.next() {
+                if arg == "--address" {
+                    let value = args.next().ok_or("--address needs a value")?;
+                    // Accept a bare IP; the app's port is fixed.
+                    let parsed = value
+                        .parse::<std::net::SocketAddr>()
+                        .or_else(|_| {
+                            value
+                                .parse::<std::net::IpAddr>()
+                                .map(|ip| std::net::SocketAddr::new(ip, protocol::DIRECT_PORT))
+                        })
+                        .map_err(|_| format!("--address {value:?} is not an IP address"))?;
+                    address = Some(parsed);
+                } else if code.is_none() && !arg.starts_with("--") {
+                    code = Some(arg);
+                } else {
+                    return Err(format!("unexpected argument {arg:?} for `pair`"));
+                }
+            }
+            let code = code.ok_or("`moreland pair` needs the code shown on the tablet")?;
+            return Ok(Command::Pair { code, address });
+        }
+        Some("devices") => {
+            args.next();
+            if let Some(extra) = args.next() {
+                return Err(format!(
+                    "`moreland devices` takes no arguments, got {extra:?}"
+                ));
+            }
+            return Ok(Command::Devices);
+        }
+        _ => {}
     }
 
     let mut config = session::Config::default();
@@ -174,6 +221,35 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     }))
 }
 
+/// `moreland pair`: find the tablet that is showing a code, and pair with it.
+fn pair(code: &str, address: Option<std::net::SocketAddr>) -> Result<()> {
+    let dir = transport::tls::Identity::default_dir()?;
+    let identity = transport::tls::Identity::load_or_create(&dir)?;
+    let mut store = transport::trust::TrustStore::load(&dir)?;
+    let (addr, name) = match address {
+        Some(addr) => (addr, addr.ip().to_string()),
+        None => {
+            println!("looking for a tablet that is showing a pairing code…");
+            let discovery = discovery::Discovery::start()?;
+            let found = discovery
+                .wait_for_pairing(Duration::from_secs(10))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "no tablet is showing a pairing code. Open the Moreland app, or \
+                         pass --address <ip> if discovery does not work on this network"
+                    )
+                })?;
+            (found.addr, found.name)
+        }
+    };
+    let fp = transport::pairing::pair(addr, &identity, code, &mut store, &name)?;
+    println!(
+        "paired with {name} ({}). It connects automatically when its app is open.",
+        &transport::tls::fingerprint_hex(&fp)[..16]
+    );
+    Ok(())
+}
+
 fn number<T>(flag: &str, value: &str, min: T, max: T) -> Result<T, String>
 where
     T: std::str::FromStr + PartialOrd + std::fmt::Display,
@@ -198,6 +274,24 @@ fn main() -> Result<()> {
         Ok(Command::Run(args)) => args,
         Ok(Command::Help) => {
             println!("{}", include_str!("usage.txt"));
+            return Ok(());
+        }
+        Ok(Command::Pair { code, address }) => match pair(&code, address) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                eprintln!("moreland: {e:#}");
+                std::process::exit(1);
+            }
+        },
+        Ok(Command::Devices) => {
+            let dir = transport::tls::Identity::default_dir()?;
+            let store = transport::trust::TrustStore::load(&dir)?;
+            if store.entries().is_empty() {
+                println!("no paired tablets; run `moreland pair <code>`");
+            }
+            for (fp, name) in store.entries() {
+                println!("{}  {name}", &transport::tls::fingerprint_hex(fp)[..16]);
+            }
             return Ok(());
         }
         Ok(Command::Control(request)) => match control::send(request) {
@@ -268,36 +362,45 @@ fn main() -> Result<()> {
     let mut tracker = DeviceTracker::connect()?;
     tracing::info!("watching for devices");
 
-    // The last device list we were told about.
+    let mut consecutive_failures = 0u32;
+    let mut announced_idle = false;
+    // USB tablets come from adb; tablets on Wi-Fi are found over mDNS and
+    // reached directly. Only paired ones are offered.
+    // The last adb device list we were told about.
     //
     // This must persist across iterations. `next_update` only returns when the
     // list *changes*, so after a session ends for any reason other than the
     // device vanishing — a dropped socket, the app being closed, a compositor
     // hiccup — no further update is ever sent. Blocking on one there strands
     // the daemon: alive, connected, and silently never retrying.
-    let mut devices: Vec<tracker::Device> = Vec::new();
-    let mut consecutive_failures = 0u32;
-    let mut announced_idle = false;
-    // The wireless device last streamed to, and when it was last asked to
-    // come back. A Wi-Fi drop removes it from the adb list for good unless
-    // something reconnects it.
-    let mut last_wireless: Option<String> = None;
-    let mut last_reconnect = std::time::Instant::now();
+    let mut adb_devices: Vec<tracker::Device> = Vec::new();
+    let discovery = match discovery::Discovery::start() {
+        Ok(discovery) => Some(discovery),
+        Err(e) => {
+            tracing::warn!("Wi-Fi discovery is off: {e:#}");
+            None
+        }
+    };
+    let trust_dir = transport::tls::Identity::default_dir().ok();
 
     while !shutdown.load(Ordering::Relaxed) {
         // Short timeout: absence of an update is normal and just means the
         // list still stands.
         match tracker.next_update(Duration::from_millis(500)) {
             Ok(Some(update)) => {
-                control.observe(&update);
-                devices = update;
+                // Wi-Fi goes through the direct path; a wireless-debugging
+                // entry for the same tablet would only be a second route.
+                adb_devices = update
+                    .into_iter()
+                    .filter(|d| !transport::adb::is_wireless(&d.serial))
+                    .collect();
                 announced_idle = false;
                 consecutive_failures = 0;
             }
             Ok(None) => {}
             Err(e) => {
                 tracing::warn!("device tracker lost: {e}; reconnecting");
-                devices.clear();
+                adb_devices.clear();
                 sleep_with_shutdown(Duration::from_secs(2), &shutdown);
                 match DeviceTracker::connect() {
                     Ok(t) => {
@@ -309,6 +412,32 @@ fn main() -> Result<()> {
                 continue;
             }
         }
+
+        // Paired tablets currently visible on the network.
+        let mut direct: std::collections::HashMap<String, session::Direct> = Default::default();
+        if let (Some(discovery), Some(dir)) = (&discovery, &trust_dir) {
+            if let Ok(store) = transport::trust::TrustStore::load(dir) {
+                for found in discovery.snapshot() {
+                    let Some(fp) = found.fingerprint.filter(|fp| store.contains(fp)) else {
+                        continue;
+                    };
+                    direct.insert(
+                        format!("wifi:{}", found.name),
+                        session::Direct {
+                            addr: found.addr,
+                            fingerprint: fp,
+                            name: found.name,
+                        },
+                    );
+                }
+            }
+        }
+        let mut devices = adb_devices.clone();
+        devices.extend(direct.keys().map(|serial| tracker::Device {
+            serial: serial.clone(),
+            state: "device".to_string(),
+        }));
+        control.observe(&devices);
 
         let Some(device) = devices
             .iter()
@@ -336,19 +465,6 @@ fn main() -> Result<()> {
                 }
                 announced_idle = true;
             }
-            if let Some(serial) = last_wireless.as_deref() {
-                if !control.is_stopped(serial)
-                    && !devices.iter().any(|d| d.serial == serial && d.is_ready())
-                    && last_reconnect.elapsed() >= WIRELESS_RECONNECT_INTERVAL
-                {
-                    last_reconnect = std::time::Instant::now();
-                    match transport::adb::reconnect_wireless(serial) {
-                        Ok(true) => tracing::debug!("asked adb to reconnect {serial}"),
-                        Ok(false) => {}
-                        Err(e) => tracing::debug!("wireless reconnect: {e:#}"),
-                    }
-                }
-            }
             continue;
         };
 
@@ -361,8 +477,11 @@ fn main() -> Result<()> {
             session_stop.store(true, Ordering::Relaxed);
         }
         tracing::info!("device {} connected", device.serial);
-        last_wireless = transport::adb::is_wireless(&device.serial).then(|| device.serial.clone());
-        let outcome = session::run(&device.serial, &args.config, &session_stop);
+        let target = match direct.remove(&device.serial) {
+            Some(d) => session::Target::Direct(d),
+            None => session::Target::Adb(device.serial.clone()),
+        };
+        let outcome = session::run(&target, &args.config, &session_stop);
         let stopped_by_command = control.end();
 
         if args.once || shutdown.load(Ordering::Relaxed) {
@@ -408,9 +527,6 @@ fn main() -> Result<()> {
     tracing::info!("shutting down");
     Ok(())
 }
-
-/// How often to ask adb to reconnect a wireless device that has dropped.
-const WIRELESS_RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
 
 fn sleep_with_shutdown(duration: Duration, shutdown: &AtomicBool) {
     let start = std::time::Instant::now();
