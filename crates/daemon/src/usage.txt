@@ -1,8 +1,10 @@
-moreland — turn a USB-connected Android tablet into a second monitor
+moreland — turn an Android tablet into a second monitor, over USB or Wi-Fi
 
 USAGE
     moreland [OPTIONS]
     moreland stop | start | status
+    moreland pair [--address <IP>] <CODE>
+    moreland devices
 
     With no options it runs as a daemon: plug the tablet in and a virtual
     monitor appears, unplug it and the monitor disappears.
@@ -39,6 +41,17 @@ OPTIONS
     --stats             print round-trip latency statistics on exit
     -h, --help          show this help
 
+WI-FI (no adb)
+    Open the Moreland app on the tablet; it shows a pairing code the first
+    time. On the computer, once:
+
+        moreland pair K7QD-M2XF-9WHP
+
+    After that, opening the app on the same network is enough. Traffic is
+    TLS, and each side only accepts the other's paired certificate. Use
+    --address if mDNS discovery does not work on your network. The app's
+    port is TCP 27184; `moreland devices` lists paired tablets.
+
 COMMANDS (for a daemon that is already running)
     stop                stop streaming; the daemon keeps running, and the
                         tablet stays stopped until it is unplugged and
@@ -47,7 +60,8 @@ COMMANDS (for a daemon that is already running)
     status              show what the daemon is doing
 
 NOTES
-    The tablet needs the companion app installed and USB debugging enabled.
+    Over USB the tablet needs the companion app installed and USB debugging
+    enabled. Over Wi-Fi it needs only the app, opened on the tablet.
     Diagnostics from the device:  adb logcat -s Moreland
 
     Resolution is detected from the tablet's panel and matched to its aspect
