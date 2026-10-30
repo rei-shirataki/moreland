@@ -4,6 +4,7 @@
 
 pub mod adb;
 pub mod process;
+pub mod tls;
 
 use anyhow::{bail, Context, Result};
 use protocol::{Codec, FrameHeader, StreamHeader};
