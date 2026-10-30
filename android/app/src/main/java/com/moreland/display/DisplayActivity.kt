@@ -29,6 +29,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var surfaceView: SurfaceView
     private lateinit var status: TextView
     private var stream: VideoStream? = null
+    private var direct: DirectServer? = null
     private var reportedSize: Pair<Int, Int>? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private val refreshStatusTask = Runnable { refreshStatus() }
@@ -36,13 +37,11 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Only worth holding when the host is reached over Wi-Fi; over USB the
-        // radio is irrelevant and the lock would just cost battery.
-        if (intent.getBooleanExtra(Protocol.WIRELESS_EXTRA, false)) {
-            wifiLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
-                ?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "moreland")
-                ?.apply { setReferenceCounted(false) }
-        }
+        // Held while on screen. Over USB the radio is irrelevant and this costs
+        // a little battery; over Wi-Fi it is what keeps latency down.
+        wifiLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
+            ?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "moreland")
+            ?.apply { setReferenceCounted(false) }
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.setBackgroundDrawableResource(android.R.color.black)
@@ -68,7 +67,17 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
         setContentView(root)
 
         val socketName = Protocol.socketName(intent.getStringExtra(Protocol.SOCKET_EXTRA))
-        stream = VideoStream(socketName).also { it.start() }
+        stream = VideoStream(socketName).also {
+            it.sizeProvider = {
+                val metrics = resources.displayMetrics
+                metrics.widthPixels to metrics.heightPixels
+            }
+            it.start()
+        }
+        direct = DirectServer(this, stream!!) { runOnUiThread { refreshStatus() } }
+            .also { it.start() }
+        // Tapping the waiting screen starts pairing with another computer.
+        status.setOnClickListener { direct?.startPairing() }
         surfaceView.holder.addCallback(this)
         @Suppress("ClickableViewAccessibility")
         surfaceView.setOnTouchListener { view, event -> forwardTouch(view, event) }
@@ -179,6 +188,8 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onDestroy() {
         status.removeCallbacks(refreshStatusTask)
+        direct?.stop()
+        direct = null
         stream?.stop()
         stream = null
         super.onDestroy()
@@ -188,10 +199,20 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
         val stream = this.stream ?: return
         if (stream.framesDecoded > 0) {
             status.visibility = View.GONE
-        } else {
-            stream.lastError?.let { status.text = "Waiting for host…\n\nLast error: $it" }
-            status.postDelayed(refreshStatusTask, 1000)
+            return
         }
+        status.visibility = View.VISIBLE
+        val code = direct?.pairingCode
+        status.text = when {
+            code != null ->
+                "Pairing code\n\n${Pairing.display(code)}\n\n" +
+                    "On the computer:  moreland pair ${Pairing.display(code)}"
+            else -> "Waiting for host…\n\nOpen this app, then connect over USB, " +
+                "or over Wi-Fi from a paired computer.\n\nTap to pair a new computer." +
+                (stream.lastError?.let { "\n\nLast error: $it" } ?: "")
+        }
+        status.removeCallbacks(refreshStatusTask)
+        status.postDelayed(refreshStatusTask, 1000)
     }
 
     private companion object {

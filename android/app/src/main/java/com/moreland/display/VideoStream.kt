@@ -10,9 +10,13 @@ import android.net.LocalSocketAddress
 import android.os.Build
 import android.util.Log
 import android.view.Surface
+import android.os.Build as AndroidBuild
+import java.io.Closeable
 import java.io.DataInputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
+import java.net.Socket
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
@@ -48,7 +52,11 @@ class VideoStream(private val socketName: String) {
     /** The live decoder, so its output surface can be swapped in place. */
     @Volatile private var codec: MediaCodec? = null
     @Volatile private var serverSocket: LocalServerSocket? = null
-    @Volatile private var client: LocalSocket? = null
+    @Volatile private var client: Closeable? = null
+    /** Direct (Wi-Fi) control connection, opened by the host before its video one. */
+    @Volatile private var control: Socket? = null
+    /** Size to report in the device info; set by the activity. */
+    @Volatile var sizeProvider: () -> Pair<Int, Int> = { 1920 to 1200 }
     @Volatile private var thread: Thread? = null
     @Volatile private var ackThread: Thread? = null
     /** Set by the codec callback when the decoder died; the session loop rebuilds it. */
@@ -127,6 +135,31 @@ class VideoStream(private val socketName: String) {
         }
     }
 
+    /** Take the host's control connection and tell it about this tablet. */
+    fun attachControl(socket: Socket) {
+        val (width, height) = displaySize ?: sizeProvider()
+        socket.getOutputStream().apply {
+            write(Protocol.encodeInfo(width, height, AndroidBuild.BOARD))
+            flush()
+        }
+        val previous = control
+        control = socket
+        runCatching { previous?.close() }
+    }
+
+    /** Serve one direct session: frames in on [video], acks and touches out on the control socket. */
+    fun runDirect(video: Socket) {
+        val control = this.control ?: throw IOException("no control connection")
+        client = video
+        try {
+            session(video.getInputStream(), control.getOutputStream())
+        } finally {
+            client = null
+            runCatching { control.close() }
+            if (this.control === control) this.control = null
+        }
+    }
+
     /**
      * Tell the host the display is now this size, so it can resize the virtual
      * output to match. Safe to call at any time; the latest size is also sent
@@ -176,7 +209,7 @@ class VideoStream(private val socketName: String) {
                         }
                         Log.i(TAG, "host connected")
                         client = socket
-                        runCatching { session(socket) }
+                        runCatching { session(socket.inputStream, socket.outputStream) }
                             .onFailure {
                                 lastError = it.message
                                 Log.w(TAG, "session ended: ${it.message}")
@@ -211,9 +244,8 @@ class VideoStream(private val socketName: String) {
         )
     }
 
-    private fun session(socket: LocalSocket) {
-        val input = DataInputStream(socket.inputStream.buffered(256 * 1024))
-        val output = socket.outputStream
+    private fun session(socketInput: InputStream, output: OutputStream) {
+        val input = DataInputStream(socketInput.buffered(256 * 1024))
 
         val header = Protocol.readStreamHeader(input)
         Log.i(TAG, "stream ${header.width}x${header.height}@${header.framerate} ${header.mime}")
