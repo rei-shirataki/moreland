@@ -72,7 +72,7 @@ class VideoStream(private val socketName: String) {
     private val activeTouches = BooleanArray(Protocol.MAX_TOUCH_SLOTS)
 
     /** True only while a connection is being served; touches are dropped otherwise. */
-    @Volatile private var connected = false
+    @Volatile var connected = false; private set
 
     @Volatile var framesDecoded: Long = 0; private set
     @Volatile var lastError: String? = null; private set
@@ -135,11 +135,20 @@ class VideoStream(private val socketName: String) {
         }
     }
 
+    /**
+     * `ro.board.platform`, which is what the host tunes by (`hi6250`); it is not
+     * `Build.BOARD`. Empty when it cannot be read.
+     */
+    private fun boardPlatform(): String = runCatching {
+        val process = ProcessBuilder("getprop", "ro.board.platform").start()
+        process.inputStream.bufferedReader().use { it.readText().trim() }
+    }.getOrDefault(AndroidBuild.BOARD)
+
     /** Take the host's control connection and tell it about this tablet. */
     fun attachControl(socket: Socket) {
         val (width, height) = displaySize ?: sizeProvider()
         socket.getOutputStream().apply {
-            write(Protocol.encodeInfo(width, height, AndroidBuild.BOARD))
+            write(Protocol.encodeInfo(width, height, boardPlatform()))
             flush()
         }
         val previous = control

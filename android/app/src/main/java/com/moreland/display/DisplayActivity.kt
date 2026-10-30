@@ -197,7 +197,11 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
 
     private fun refreshStatus() {
         val stream = this.stream ?: return
-        if (stream.framesDecoded > 0) {
+        // Shown whenever no host is streaming, so pairing is reachable again
+        // after a session ends, not only before the first one.
+        status.removeCallbacks(refreshStatusTask)
+        status.postDelayed(refreshStatusTask, 1000)
+        if (stream.connected && stream.framesDecoded > 0) {
             status.visibility = View.GONE
             return
         }
@@ -211,8 +215,6 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
                 "or over Wi-Fi from a paired computer.\n\nTap to pair a new computer." +
                 (stream.lastError?.let { "\n\nLast error: $it" } ?: "")
         }
-        status.removeCallbacks(refreshStatusTask)
-        status.postDelayed(refreshStatusTask, 1000)
     }
 
     private companion object {
