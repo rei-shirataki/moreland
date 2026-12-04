@@ -13,13 +13,14 @@
 
 mod control;
 mod discovery;
+mod display;
 mod inflight;
 mod output;
 mod session;
 mod touch;
 mod tracker;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,6 +45,7 @@ struct Args {
 #[derive(Debug)]
 enum Command {
     Run(Args),
+    PrintRule(session::Config),
     Help,
     /// Talk to the daemon that is already running.
     Control(control::Request),
@@ -116,6 +118,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     let mut config = session::Config::default();
     let mut once = false;
     let mut seconds = None;
+    let mut print_rule = false;
     let (mut width, mut height) = (None, None);
 
     let mut it = args;
@@ -144,6 +147,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
                 | "--position"
                 | "--position-y"
                 | "--scale"
+                | "--transform"
                 | "--output-name"
                 | "--seconds"
         );
@@ -180,6 +184,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
                     .filter(|v| (0.5..=4.0).contains(v))
                     .ok_or_else(|| format!("--scale {text:?} must be a number in 0.5..4"))?;
             }
+            "--transform" => config.transform = number(&flag, &value()?, 0, 7)?,
+            "--print-rule" => print_rule = true,
             "--output-name" => {
                 let name = value()?;
                 // The name is spliced into `hyprctl keyword monitor` rules,
@@ -213,6 +219,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
         }
         (None, None) => None,
     };
+
+    if print_rule {
+        return Ok(Command::PrintRule(config));
+    }
 
     Ok(Command::Run(Args {
         config,
@@ -250,6 +260,52 @@ fn pair(code: &str, address: Option<std::net::SocketAddr>) -> Result<()> {
     Ok(())
 }
 
+/// Render the effective display configuration as compositor configuration.
+///
+/// This is the single source of truth for the `monitor=` line in
+/// `hyprland.conf` and the `hl.monitor` call in `hyprland.lua`: the same
+/// [`display::Layout`] that shapes the output on connect prints the static rule
+/// a config reload falls back to.
+fn print_layout(config: &session::Config) -> Result<String> {
+    let mode = match config.resolution {
+        Some(mode) => mode,
+        None => {
+            let serial = transport::adb::devices()?
+                .into_iter()
+                .next()
+                .context(
+                    "no tablet attached; pass --width and --height to print a rule without one",
+                )?
+                .serial;
+            let panel = transport::adb::display_size(&serial)?;
+            display::panel_mode(panel, config.max_width)
+        }
+    };
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let command = format!("moreland {}", shell_join(&args));
+    Ok(config.layout(mode).config_snippet(command.trim_end()))
+}
+
+/// Join arguments into one line a shell splits back into the same arguments.
+fn shell_join(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            let plain = !arg.is_empty()
+                && arg.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(c, '-' | '_' | '.' | ',' | '/' | ':' | '=' | '@' | '+')
+                });
+            if plain {
+                arg.clone()
+            } else {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn even_dimension(flag: &str, value: &str) -> Result<u32, String> {
     let parsed = number(flag, value, 2, u32::from(u16::MAX))?;
     if !parsed.is_multiple_of(2) {
@@ -280,6 +336,16 @@ fn main() -> Result<()> {
 
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(Command::Run(args)) => args,
+        Ok(Command::PrintRule(config)) => match print_layout(&config) {
+            Ok(rule) => {
+                print!("{rule}");
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("moreland: {e:#}");
+                std::process::exit(1);
+            }
+        },
         Ok(Command::Help) => {
             println!("{}", include_str!("usage.txt"));
             return Ok(());
@@ -594,10 +660,37 @@ mod tests {
             &["--width", "1920"],
             &["--once=yes"],
             &["--output-name", "a,b"],
+            &["--transform", "8"],
+            &["--transform", "-1"],
+            &["--print-rule=yes"],
             &["--seconds", "0"],
         ] {
             assert!(parse(bad).is_err(), "{bad:?} was accepted");
         }
+    }
+
+    #[test]
+    fn transform_and_print_rule_are_parsed() {
+        let args = run(&["--transform", "1"]);
+        assert_eq!(args.config.transform, 1);
+        assert!(matches!(
+            parse(&["--transform", "3", "--print-rule"]),
+            Ok(Command::PrintRule(c)) if c.transform == 3
+        ));
+    }
+
+    #[test]
+    fn shell_join_quotes_what_a_shell_would_split() {
+        let list = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            shell_join(&list(&["--fps", "120", "--output-name", "HEADLESS-1"])),
+            "--fps 120 --output-name HEADLESS-1"
+        );
+        assert_eq!(
+            shell_join(&list(&["--output-name", "my output", ""])),
+            "--output-name 'my output' ''"
+        );
+        assert_eq!(shell_join(&list(&["it's"])), "'it'\\''s'");
     }
 
     #[test]

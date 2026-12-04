@@ -27,6 +27,10 @@ OPTIONS
                         1920px; override either axis to fit your layout
     --scale <F>         display scale of the virtual output [default: 1.25]
                         higher = larger UI (Hyprland)
+    --transform <N>     output rotation, 0-7 as in Hyprland [default: 0]
+                        1 = 90 deg clockwise; applied via wlr-randr on labwc
+    --print-rule        print the compositor monitor rule (hyprland.conf,
+                        hyprland.lua, and wlr-randr) and exit
     --output-name <NAME>
                         name of the virtual output      [default: moreland]
                         required on labwc, which cannot create one and must

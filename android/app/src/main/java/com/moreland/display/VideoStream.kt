@@ -18,6 +18,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.Socket
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
@@ -44,6 +45,7 @@ class VideoStream(private val socketName: String) {
         const val INPUT_TIMEOUT_MS = 2000L
         const val SURFACE_WAIT_MS = 5000L
         const val MAX_QUEUED_MOVES = 256
+        const val MAX_STAMPS = 256
         /** Decoder rebuilds allowed per window before the session is given up on. */
         const val MAX_DECODER_RECOVERIES = 3
         const val RECOVERY_WINDOW_MS = 30_000L
@@ -73,11 +75,22 @@ class VideoStream(private val socketName: String) {
     private val freeInputs = LinkedBlockingQueue<Int>()
     /** Encoded device-to-host messages, written by one thread so they never interleave. */
     private val outgoing = LinkedBlockingQueue<ByteArray>()
+    /** Clock readings for a frame on its way through the decoder. */
+    private class Stamp(val receivedNs: Long, val queuedNs: Long) {
+        @Volatile var readyNs = 0L
+    }
+    /** In-flight frames by presentation timestamp (microseconds). */
+    private val stamps = ConcurrentHashMap<Long, Stamp>()
+    /** When the previous frame reached the screen, for the interval between. */
+    @Volatile private var lastRenderedNs = 0L
     /** Latest display size, resent at the start of every connection. */
     @Volatile private var displaySize: Pair<Int, Int>? = null
 
     /** Contacts the host believes are down, so they can be lifted if the view goes away. */
     private val activeTouches = BooleanArray(Protocol.MAX_TOUCH_SLOTS)
+
+    /** Frame rate of the current stream, or 0 before one starts. */
+    @Volatile private var streamFps = 0
 
     /** True only while a connection is being served; touches are dropped otherwise. */
     @Volatile var connected = false; private set
@@ -100,11 +113,33 @@ class VideoStream(private val socketName: String) {
      */
     fun setSurface(surface: Surface?) {
         this.surface = surface
+        if (surface != null) requestFrameRate(surface, streamFps)
         val codec = this.codec ?: return
         if (surface != null && surface.isValid) {
             runCatching { codec.setOutputSurface(surface) }
                 .onFailure { Log.w(TAG, "setOutputSurface failed: ${it.message}") }
         }
+    }
+
+    /**
+     * Tell the system this surface shows a fixed-rate source, so it can run the
+     * panel at a matching refresh. A 60 fps stream on a 90 Hz panel holds
+     * frames for an uneven one or two refreshes each, which looks like
+     * micro-stutter; at 60 Hz every frame lasts exactly one refresh.
+     */
+    private fun requestFrameRate(surface: Surface, fps: Int) {
+        if (fps <= 0 || !surface.isValid || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                surface.setFrameRate(
+                    fps.toFloat(),
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                    Surface.CHANGE_FRAME_RATE_ALWAYS,
+                )
+            } else {
+                surface.setFrameRate(fps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+            }
+        }.onFailure { Log.w(TAG, "setFrameRate failed: ${it.message}") }
     }
 
     /**
@@ -265,8 +300,8 @@ class VideoStream(private val socketName: String) {
                         try {
                             runCatching { session(socket.inputStream, socket.outputStream) }
                                 .onFailure {
-                                    lastError = it.message
-                                    Log.w(TAG, "session ended: ${it.message}")
+                                    lastError = it.message ?: it.javaClass.simpleName
+                                    Log.w(TAG, "session ended: $it", it)
                                 }
                         } finally {
                             runCatching { socket.close() }
@@ -308,8 +343,12 @@ class VideoStream(private val socketName: String) {
         Log.i(TAG, "stream ${header.width}x${header.height}@${header.framerate} ${header.mime}")
 
         val target = awaitSurface()
+        streamFps = header.framerate
+        requestFrameRate(target, streamFps)
         freeInputs.clear()
         outgoing.clear()
+        stamps.clear()
+        lastRenderedNs = 0L
         // A new connection means a new injector on the host, with nothing down.
         synchronized(activeTouches) { activeTouches.fill(false) }
 
@@ -338,10 +377,15 @@ class VideoStream(private val socketName: String) {
                         runCatching { codec.stop() }
                         runCatching { codec.release() }
                         freeInputs.clear()
+                        stamps.clear()
+                        lastRenderedNs = 0L
                         streamHeader = h
+                        streamFps = h.framerate
                         decoderFailed = false
                         awaitKeyframe = false
-                        codec = configureCodec(h, awaitSurface())
+                        val nextSurface = awaitSurface()
+                        requestFrameRate(nextSurface, streamFps)
+                        codec = configureCodec(h, nextSurface)
                         this.codec = codec
                         continue
                     }
@@ -350,6 +394,7 @@ class VideoStream(private val socketName: String) {
                     scratch = ByteArray(frame.length)
                 }
                 Protocol.readFully(input, scratch, frame.length)
+                val receivedNs = System.nanoTime()
 
                 if (decoderFailed) {
                     // The decoder died (some hardware decoders assert on a bad
@@ -371,6 +416,8 @@ class VideoStream(private val socketName: String) {
                     runCatching { codec.stop() }
                     runCatching { codec.release() }
                     freeInputs.clear()
+                    stamps.clear()
+                    lastRenderedNs = 0L
                     codec = configureCodec(streamHeader, awaitSurface())
                     this.codec = codec
                     // Nothing before the next keyframe can be decoded.
@@ -404,7 +451,10 @@ class VideoStream(private val socketName: String) {
 
                 val flags = if (frame.keyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                 // MediaCodec timestamps are microseconds; the wire uses nanoseconds.
-                codec.queueInputBuffer(index, 0, frame.length, frame.ptsNs / 1000, flags)
+                val ptsUs = frame.ptsNs / 1000
+                if (stamps.size > MAX_STAMPS) stamps.clear()
+                stamps[ptsUs] = Stamp(receivedNs, System.nanoTime())
+                codec.queueInputBuffer(index, 0, frame.length, ptsUs, flags)
             }
         } finally {
             connected = false
@@ -423,10 +473,17 @@ class VideoStream(private val socketName: String) {
     /**
      * Low-latency hints, most to least aggressive. Some decoders reject a
      * format outright (`Error 0xfffffc0e`, ERROR_UNSUPPORTED) when a hint they
-     * do not implement is present, so each attempt drops one and the first that
-     * configures wins. A stream with no hints is slower but still correct.
+     * do not implement is present, and some (e.g. Exynos at 2560x1600@90)
+     * refuse to start with `KEY_OPERATING_RATE`, so each attempt drops one and
+     * the first that starts wins. A stream with no hints is slower but still
+     * correct.
      */
-    private enum class Hints { LOW_LATENCY_AND_VENDOR, REALTIME_ONLY, NONE }
+    private enum class Hints {
+        LOW_LATENCY_AND_VENDOR,
+        REALTIME_WITH_OPERATING_RATE,
+        REALTIME_ONLY,
+        NONE,
+    }
 
     private fun configureCodec(header: Protocol.StreamHeader, target: Surface): MediaCodec {
         var failure: Exception? = null
@@ -434,7 +491,7 @@ class VideoStream(private val socketName: String) {
             try {
                 return configureCodec(header, target, hints)
             } catch (e: Exception) {
-                Log.w(TAG, "decoder config with $hints failed: ${e.message}")
+                Log.w(TAG, "decoder config with $hints failed: $e")
                 failure = e
             }
         }
@@ -452,17 +509,19 @@ class VideoStream(private val socketName: String) {
             format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
         }
         if (hints != Hints.NONE) {
-            // Realtime priority and an operating rate let decoders without a
-            // low-latency mode (e.g. OMX.IMG.MSVDX, which rejects
-            // KEY_LOW_LATENCY) stop scheduling for throughput over latency.
+            // Realtime priority lets decoders without a low-latency mode (e.g.
+            // OMX.IMG.MSVDX, which rejects KEY_LOW_LATENCY) stop scheduling for
+            // throughput over latency.
             format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+        }
+        if (hints == Hints.LOW_LATENCY_AND_VENDOR || hints == Hints.REALTIME_WITH_OPERATING_RATE) {
             format.setInteger(MediaFormat.KEY_OPERATING_RATE, header.framerate)
         }
-        // This device exposes OMX.qcom decoders and declares no `low-latency`
-        // feature, so KEY_LOW_LATENCY may be ignored. The Qualcomm vendor
-        // extension is the fallback.
+        // Vendor low-latency extensions for Qualcomm and Samsung Exynos decoders
+        // that do not honour or declare standard KEY_LOW_LATENCY.
         if (hints == Hints.LOW_LATENCY_AND_VENDOR) {
             runCatching { format.setInteger("vendor.qti-ext-dec-low-latency.enable", 1) }
+            runCatching { format.setInteger("vendor.rtc-ext-dec-low-latency.enable", 1) }
         }
 
         val generation = ++codecGeneration
@@ -484,13 +543,15 @@ class VideoStream(private val socketName: String) {
                     // without rendering so the buffer is recycled rather than the
                     // session failing. Render first, account after; the
                     // acknowledgement is queued so this callback never blocks.
+                    val readyNs = System.nanoTime()
+                    stamps[info.presentationTimeUs]?.readyNs = readyNs
                     val render = surface?.isValid == true
                     // Pass a render time (now) instead of a bare flag so the
                     // frame is queued for the next vsync explicitly rather than
                     // at whatever point the release happens to land.
                     runCatching {
                         if (render) {
-                            codec.releaseOutputBuffer(index, System.nanoTime())
+                            codec.releaseOutputBuffer(index, readyNs)
                         } else {
                             codec.releaseOutputBuffer(index, false)
                         }
@@ -522,6 +583,27 @@ class VideoStream(private val socketName: String) {
                     Log.i(TAG, "output format: $format")
                 }
             })
+
+            // Fires when the frame actually reaches the panel, with the clock
+            // reading from that moment. This is the only honest "displayed"
+            // time: releasing the buffer merely schedules it for the next vsync.
+            codec.setOnFrameRenderedListener({ _, ptsUs, renderedNs ->
+                if (codecGeneration != generation) return@setOnFrameRenderedListener
+                // `renderedNs` is when the frame reached the screen, on the
+                // System.nanoTime() clock the stamps use.
+                val stamp = stamps.remove(ptsUs) ?: return@setOnFrameRenderedListener
+                val previous = lastRenderedNs
+                lastRenderedNs = renderedNs
+                outgoing.offer(
+                    Protocol.encodeTiming(
+                        ptsUs = ptsUs,
+                        queueWaitUs = ((stamp.queuedNs - stamp.receivedNs) / 1000).coerceAtLeast(0),
+                        decodeUs = ((stamp.readyNs - stamp.queuedNs) / 1000).coerceAtLeast(0),
+                        displayWaitUs = ((renderedNs - stamp.readyNs) / 1000).coerceAtLeast(0),
+                        renderIntervalUs = if (previous == 0L) 0 else ((renderedNs - previous) / 1000).coerceAtLeast(0),
+                    )
+                )
+            }, null)
 
             codec.configure(format, target, null, 0)
             codec.start()

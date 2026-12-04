@@ -28,12 +28,15 @@
 //! Device → host messages are each introduced by a one-byte tag:
 //!
 //! ```text
-//! ACK         (9 bytes)  tag 0x01, pts u64   a frame was rendered
-//! TOUCH       (7 bytes)  tag 0x02, action u8, slot u8, x u16, y u16
-//! ORIENTATION (5 bytes)  tag 0x03, width u16, height u16
-//!                        the device's current display size, e.g. after rotation
-//! KEYFRAME    (1 byte)   tag 0x04
-//!                        the decoder was rebuilt and needs a keyframe now
+//! ACK         (9 bytes)   tag 0x01, pts u64   a frame was rendered
+//! TOUCH       (7 bytes)   tag 0x02, action u8, slot u8, x u16, y u16
+//! TIMING      (25 bytes)  tag 0x03, see [`Timing`]
+//! ORIENTATION (5 bytes)   tag 0x04, width u16, height u16
+//!                         the device's current display size, e.g. after rotation
+//! KEYFRAME    (1 byte)    tag 0x05
+//!                         the decoder was rebuilt and needs a keyframe now
+//! INFO        (6+N bytes) tag 0x06, width u16, height u16, len u8, board [u8; len]
+//!                         first message on a direct (non-adb) control connection
 //! ```
 //!
 //! Touch coordinates are normalised to `0..=TOUCH_EXTENT` across the whole
@@ -46,7 +49,7 @@
 use anyhow::{bail, Context, Result};
 
 pub const MAGIC: [u8; 4] = *b"MRLD";
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 pub const STREAM_HEADER_LEN: usize = 16;
 pub const FRAME_HEADER_LEN: usize = 16;
 
@@ -167,13 +170,17 @@ impl FrameHeader {
 }
 
 /// Tag byte introducing each device → host message.
+/// Device → host message types, matching upstream's tag registry:
+/// 0x01 ACK, 0x02 TOUCH/POINTER, 0x03 TIMING, 0x04 ORIENTATION, 0x05 KEYFRAME,
+/// 0x06 INFO (direct Wi-Fi control connection).
 pub const TAG_ACK: u8 = 0x01;
 pub const TAG_TOUCH: u8 = 0x02;
-pub const TAG_ORIENTATION: u8 = 0x03;
-pub const TAG_KEYFRAME: u8 = 0x04;
+pub const TAG_TIMING: u8 = 0x03;
+pub const TAG_ORIENTATION: u8 = 0x04;
+pub const TAG_KEYFRAME: u8 = 0x05;
 /// First message on a direct (non-adb) control connection: what the host
 /// would otherwise have read with `getprop` and `wm size`.
-pub const TAG_INFO: u8 = 0x05;
+pub const TAG_INFO: u8 = 0x06;
 
 /// Device → host acknowledgement, sent when a frame is handed to the display.
 ///
@@ -188,6 +195,59 @@ pub const ORIENTATION_LEN: usize = 1 + 2 + 2;
 
 /// Length of a TOUCH message including its tag.
 pub const TOUCH_LEN: usize = 1 + 1 + 1 + 2 + 2;
+
+/// Length of a TIMING message including its tag.
+pub const TIMING_LEN: usize = 1 + 24;
+
+/// Where one frame spent its time on the tablet, in microseconds. All four
+/// figures are differences between readings of the tablet's own clock, so they
+/// mean something even though host and tablet clocks are unrelated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timing {
+    /// Identifies the frame: the presentation timestamp it was sent with,
+    /// truncated to microseconds the way the decoder reports it.
+    pub pts_us: u64,
+    /// From the whole frame arriving to the decoder accepting it. Non-zero
+    /// when the decoder had no free input buffer.
+    pub queue_wait_us: u32,
+    /// From the decoder accepting the frame to the picture being ready.
+    pub decode_us: u32,
+    /// From the picture being ready to it actually reaching the screen, which
+    /// the display only does on a refresh boundary.
+    pub display_wait_us: u32,
+    /// Time since the previous frame reached the screen; 0 for the first. The
+    /// direct measure of stutter: an even stream has near-constant values.
+    pub render_interval_us: u32,
+}
+
+impl Timing {
+    pub fn encode(&self) -> [u8; TIMING_LEN] {
+        let mut buf = [0u8; TIMING_LEN];
+        buf[0] = TAG_TIMING;
+        buf[1..9].copy_from_slice(&self.pts_us.to_be_bytes());
+        buf[9..13].copy_from_slice(&self.queue_wait_us.to_be_bytes());
+        buf[13..17].copy_from_slice(&self.decode_us.to_be_bytes());
+        buf[17..21].copy_from_slice(&self.display_wait_us.to_be_bytes());
+        buf[21..25].copy_from_slice(&self.render_interval_us.to_be_bytes());
+        buf
+    }
+
+    fn decode(payload: &[u8]) -> Self {
+        let u32_at = |at: usize| u32::from_be_bytes(payload[at..at + 4].try_into().unwrap());
+        Self {
+            pts_us: u64::from_be_bytes(payload[0..8].try_into().unwrap()),
+            queue_wait_us: u32_at(8),
+            decode_us: u32_at(12),
+            display_wait_us: u32_at(16),
+            render_interval_us: u32_at(20),
+        }
+    }
+}
+
+/// Wire encoding of a [`Timing`] message, for tests and tools.
+pub fn encode_timing(timing: &Timing) -> [u8; TIMING_LEN] {
+    timing.encode()
+}
 
 /// Touch coordinates run `0..=TOUCH_EXTENT` across the streamed image.
 pub const TOUCH_EXTENT: u16 = u16::MAX;
@@ -246,6 +306,8 @@ pub enum DeviceMessage {
         height: u16,
     },
     Touch(TouchEvent),
+    /// Per-frame timing breakdown measured on the device.
+    Timing(Timing),
     /// The device rebuilt its decoder and cannot show anything until the next
     /// keyframe, which would otherwise be up to a full keyframe interval away.
     KeyframeRequest,
@@ -346,6 +408,15 @@ pub fn parse_device_message(buf: &[u8]) -> Result<Option<(DeviceMessage, usize)>
             }
             let pts_ns = u64::from_be_bytes(buf[1..ACK_LEN].try_into().unwrap());
             Ok(Some((DeviceMessage::Ack { pts_ns }, ACK_LEN)))
+        }
+        TAG_TIMING => {
+            if buf.len() < TIMING_LEN {
+                return Ok(None);
+            }
+            Ok(Some((
+                DeviceMessage::Timing(Timing::decode(&buf[1..TIMING_LEN])),
+                TIMING_LEN,
+            )))
         }
         TAG_ORIENTATION => {
             if buf.len() < ORIENTATION_LEN {
@@ -478,6 +549,25 @@ mod tests {
                 },
                 ACK_LEN
             ))
+        );
+    }
+
+    #[test]
+    fn timing_round_trips_and_waits_for_the_whole_message() {
+        let timing = Timing {
+            pts_us: 123_456_789,
+            queue_wait_us: 1,
+            decode_us: 7_800,
+            display_wait_us: 9_100,
+            render_interval_us: 16_667,
+        };
+        let wire = encode_timing(&timing);
+        for cut in 0..wire.len() {
+            assert!(parse_device_message(&wire[..cut]).unwrap().is_none());
+        }
+        assert_eq!(
+            parse_device_message(&wire).unwrap(),
+            Some((DeviceMessage::Timing(timing), TIMING_LEN))
         );
     }
 

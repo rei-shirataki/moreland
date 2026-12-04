@@ -139,7 +139,15 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
         }
 
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN ->
+            MotionEvent.ACTION_DOWN -> {
+                // By default Android batches touch samples to the display's
+                // refresh, so an event can wait up to a frame before this code
+                // even sees it. Ask for each sample as it arrives; this lasts
+                // until the finger lifts.
+                view.requestUnbufferedDispatch(event)
+                send(Protocol.TOUCH_DOWN, event.actionIndex)
+            }
+            MotionEvent.ACTION_POINTER_DOWN ->
                 send(Protocol.TOUCH_DOWN, event.actionIndex)
             MotionEvent.ACTION_MOVE ->
                 for (index in 0 until event.pointerCount) send(Protocol.TOUCH_MOVE, index)
