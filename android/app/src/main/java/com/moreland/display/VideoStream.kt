@@ -61,6 +61,8 @@ class VideoStream(private val socketName: String) {
     @Volatile private var ackThread: Thread? = null
     /** Set by the codec callback when the decoder died; the session loop rebuilds it. */
     @Volatile private var decoderFailed = false
+    /** Monotonic counter so late callbacks from a released codec are ignored. */
+    @Volatile private var codecGeneration: Long = 0
 
     private val freeInputs = LinkedBlockingQueue<Int>()
     /** Encoded device-to-host messages, written by one thread so they never interleave. */
@@ -187,19 +189,23 @@ class VideoStream(private val socketName: String) {
 
     fun stop() {
         running = false
-        // Closing a LocalServerSocket does not reliably wake a thread parked
-        // in accept(), and a thread left there keeps the socket name bound,
-        // so a later instance in this process could never listen. A throwaway
-        // connection does wake it: it fails the peer check, and the loop then
-        // sees `running` is false. Connect before closing, or there is
-        // nothing left to connect to.
-        runCatching { LocalSocket().use { it.connect(LocalSocketAddress(socketName)) } }
-        runCatching { client?.close() }
-        runCatching { serverSocket?.close() }
-        thread?.interrupt()
-        ackThread?.interrupt()
+        val server = serverSocket
+        val activeClient = client
+        val streamThread = thread
+        val writerThread = ackThread
         thread = null
         ackThread = null
+        runCatching { activeClient?.close() }
+        streamThread?.interrupt()
+        writerThread?.interrupt()
+        // Closing a LocalServerSocket does not reliably wake a thread parked
+        // in accept(), and a thread left there keeps the socket name bound,
+        // so a later instance in this process could never listen. Perform the
+        // throwaway wake-up connect off the UI thread before closing the server.
+        Thread({
+            runCatching { LocalSocket().use { it.connect(LocalSocketAddress(socketName)) } }
+            runCatching { server?.close() }
+        }, "moreland-stop").start()
     }
 
     private fun acceptLoop() {
@@ -285,6 +291,7 @@ class VideoStream(private val socketName: String) {
                         // sends is a keyframe from a new encoder.
                         val h = next.header
                         Log.i(TAG, "stream ${h.width}x${h.height}@${h.framerate} ${h.mime}")
+                        codecGeneration++
                         this.codec = null
                         runCatching { codec.stop() }
                         runCatching { codec.release() }
@@ -317,6 +324,7 @@ class VideoStream(private val socketName: String) {
                     }
                     recoveries.addLast(now)
                     Log.w(TAG, "rebuilding decoder after error")
+                    codecGeneration++
                     this.codec = null
                     runCatching { codec.stop() }
                     runCatching { codec.release() }
@@ -338,6 +346,17 @@ class VideoStream(private val socketName: String) {
                     continue
                 }
                 val inputBuffer = codec.getInputBuffer(index) ?: continue
+                if (frame.length > inputBuffer.capacity()) {
+                    Log.w(
+                        TAG,
+                        "frame of ${frame.length} bytes exceeds decoder input buffer " +
+                            "(${inputBuffer.capacity()}); dropping and requesting keyframe"
+                    )
+                    freeInputs.offer(index)
+                    awaitKeyframe = true
+                    outgoing.offer(Protocol.encodeKeyframeRequest())
+                    continue
+                }
                 inputBuffer.clear()
                 inputBuffer.put(scratch, 0, frame.length)
 
@@ -347,11 +366,15 @@ class VideoStream(private val socketName: String) {
             }
         } finally {
             connected = false
+            codecGeneration++
             this.codec = null
             runCatching { codec.stop() }
             runCatching { codec.release() }
-            ackThread?.interrupt()
+            val writer = ackThread
             ackThread = null
+            writer?.interrupt()
+            runCatching { socket.shutdownOutput() }
+            runCatching { writer?.join(1000) }
         }
     }
 
@@ -400,10 +423,12 @@ class VideoStream(private val socketName: String) {
             runCatching { format.setInteger("vendor.qti-ext-dec-low-latency.enable", 1) }
         }
 
+        val generation = ++codecGeneration
         val codec = MediaCodec.createDecoderByType(header.mime)
         try {
             codec.setCallback(object : MediaCodec.Callback() {
                 override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
+                    if (codecGeneration != generation) return
                     freeInputs.offer(index)
                 }
 
@@ -412,6 +437,7 @@ class VideoStream(private val socketName: String) {
                     index: Int,
                     info: MediaCodec.BufferInfo,
                 ) {
+                    if (codecGeneration != generation) return
                     // Render only while a surface is attached; otherwise release
                     // without rendering so the buffer is recycled rather than the
                     // session failing. Render first, account after; the
@@ -426,14 +452,16 @@ class VideoStream(private val socketName: String) {
                         } else {
                             codec.releaseOutputBuffer(index, false)
                         }
-                    }
-                    if (render) {
-                        framesDecoded++
-                        outgoing.offer(Protocol.encodeAck(info.presentationTimeUs * 1000))
+                    }.onSuccess {
+                        if (render) {
+                            framesDecoded++
+                            outgoing.offer(Protocol.encodeAck(info.presentationTimeUs * 1000))
+                        }
                     }
                 }
 
                 override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
+                    if (codecGeneration != generation) return
                     lastError = e.message
                     // A transient error (typically a resource briefly unavailable)
                     // clears on its own; decoding carries on, as it did before.
@@ -445,10 +473,7 @@ class VideoStream(private val socketName: String) {
                     // Anything else needs the codec rebuilt. Flag it for the
                     // session loop, which owns the codec and does so on the
                     // next frame without dropping the connection.
-                    val live = this@VideoStream.codec
-                    if (live == null || live === codec) {
-                        decoderFailed = true
-                    }
+                    decoderFailed = true
                 }
 
                 override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {

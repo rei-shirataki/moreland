@@ -4,6 +4,7 @@ package com.moreland.display
 
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
 import android.net.wifi.WifiManager
@@ -30,6 +31,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var status: TextView
     private var stream: VideoStream? = null
     private var direct: DirectServer? = null
+    private var currentSocketName: String? = null
     private var reportedSize: Pair<Int, Int>? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private val refreshStatusTask = Runnable { refreshStatus() }
@@ -38,7 +40,8 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
         super.onCreate(savedInstanceState)
 
         // Held while on screen. Over USB the radio is irrelevant and this costs
-        // a little battery; over Wi-Fi it is what keeps latency down.
+        // a little battery; over Wi-Fi (including direct TLS) it is what keeps
+        // latency down.
         wifiLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
             ?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "moreland")
             ?.apply { setReferenceCounted(false) }
@@ -67,6 +70,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
         setContentView(root)
 
         val socketName = Protocol.socketName(intent.getStringExtra(Protocol.SOCKET_EXTRA))
+        currentSocketName = socketName
         stream = VideoStream(socketName).also {
             it.sizeProvider = {
                 val metrics = resources.displayMetrics
@@ -82,6 +86,33 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
         @Suppress("ClickableViewAccessibility")
         surfaceView.setOnTouchListener { view, event -> forwardTouch(view, event) }
         goImmersive()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+
+        val socketName = Protocol.socketName(intent.getStringExtra(Protocol.SOCKET_EXTRA))
+        if (socketName != currentSocketName) {
+            direct?.stop()
+            stream?.stop()
+            currentSocketName = socketName
+            val next = VideoStream(socketName).also {
+                it.sizeProvider = {
+                    val metrics = resources.displayMetrics
+                    metrics.widthPixels to metrics.heightPixels
+                }
+                it.start()
+            }
+            stream = next
+            direct = DirectServer(this, next) { runOnUiThread { refreshStatus() } }
+                .also { it.start() }
+            val holderSurface = surfaceView.holder.surface
+            if (holderSurface != null && holderSurface.isValid) {
+                next.setSurface(holderSurface)
+            }
+            reportedSize?.let { (w, h) -> next.reportDisplaySize(w, h) }
+        }
     }
 
     /**

@@ -16,6 +16,7 @@
         <activity
             android:name=".DisplayActivity"
             android:exported="true"
+            android:launchMode="singleTask"
             android:screenOrientation="fullUser"
             android:resizeableActivity="false"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|density|smallestScreenSize"

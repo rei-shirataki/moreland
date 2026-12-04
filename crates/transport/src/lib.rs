@@ -128,7 +128,11 @@ fn write_all_vectored(
 ) -> std::io::Result<()> {
     let mut slices = slices;
     while !slices.is_empty() {
-        let written = writer.write_vectored(slices)?;
+        let written = match writer.write_vectored(slices) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if written == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WriteZero,
@@ -178,5 +182,47 @@ mod tests {
         assert!(sender.send_frame(&huge, 0, true).is_err());
         assert_eq!(sender.bytes_sent(), before);
         assert!(sender.send_frame(&[0u8; 16], 0, true).is_ok());
+    }
+
+    #[test]
+    fn write_all_vectored_retries_interrupted_and_partial_writes() {
+        struct FlakyWriter {
+            out: Vec<u8>,
+            interrupt_next: bool,
+        }
+        impl Write for FlakyWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.write_vectored(&[IoSlice::new(buf)])
+            }
+            fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+                if self.interrupt_next {
+                    self.interrupt_next = false;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "EINTR",
+                    ));
+                }
+                self.interrupt_next = true;
+                for slice in bufs {
+                    if !slice.is_empty() {
+                        let take = slice.len().min(3);
+                        self.out.extend_from_slice(&slice[..take]);
+                        return Ok(take);
+                    }
+                }
+                Ok(0)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut writer = FlakyWriter {
+            out: Vec::new(),
+            interrupt_next: true,
+        };
+        let mut slices = [IoSlice::new(b"hello "), IoSlice::new(b"moreland")];
+        write_all_vectored(&mut writer, &mut slices).unwrap();
+        assert_eq!(writer.out, b"hello moreland");
     }
 }

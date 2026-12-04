@@ -12,10 +12,12 @@
 
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeSet;
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -49,13 +51,42 @@ impl Request {
 }
 
 /// `$XDG_RUNTIME_DIR/moreland.sock`, which only this user can reach. Without
-/// a runtime directory, a per-user name in `/tmp`.
+/// a runtime directory, a private `0700` per-user directory in `/tmp`.
 pub fn socket_path() -> PathBuf {
     match std::env::var_os("XDG_RUNTIME_DIR") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("moreland.sock"),
         // SAFETY: getuid cannot fail.
-        _ => PathBuf::from(format!("/tmp/moreland-{}.sock", unsafe { libc::getuid() })),
+        _ => PathBuf::from(format!("/tmp/moreland-{}/moreland.sock", unsafe {
+            libc::getuid()
+        })),
     }
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    // SAFETY: getuid cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder
+        .create(dir)
+        .with_context(|| format!("creating runtime directory {}", dir.display()))?;
+    let meta = std::fs::symlink_metadata(dir)
+        .with_context(|| format!("inspecting runtime directory {}", dir.display()))?;
+    if !meta.file_type().is_dir() {
+        bail!("{} is not a directory", dir.display());
+    }
+    if meta.uid() != uid {
+        bail!(
+            "runtime directory {} is owned by uid {}, expected {uid}",
+            dir.display(),
+            meta.uid()
+        );
+    }
+    if meta.mode() & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("restricting permissions on {}", dir.display()))?;
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -189,9 +220,10 @@ impl Control {
     }
 }
 
-/// The listening socket. Removes its file when dropped.
+/// The listening socket. Removes its file and releases the lock when dropped.
 pub struct Server {
     path: PathBuf,
+    _lock: File,
 }
 
 impl Drop for Server {
@@ -202,10 +234,35 @@ impl Drop for Server {
 
 /// Bind the control socket and answer requests on a background thread.
 ///
-/// Fails if another daemon already answers on it: two daemons would fight
-/// over the same tablet.
+/// Fails if another daemon already holds the lock or answers on it: two
+/// daemons would fight over the same tablet.
 pub fn serve(control: Arc<Control>) -> Result<Server> {
     let path = socket_path();
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+
+    // Hold an exclusive non-blocking flock before touching the socket file so
+    // two daemons starting simultaneously cannot unlink each other's socket.
+    let lock_path = path.with_extension("lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("opening control lock {}", lock_path.display()))?;
+    // SAFETY: `lock` is a valid open file descriptor for the duration of the call.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            bail!(
+                "another moreland daemon is already running (control socket {})",
+                path.display()
+            );
+        }
+        return Err(err).with_context(|| format!("locking {}", lock_path.display()));
+    }
+
     if path.exists() {
         if UnixStream::connect(&path).is_ok() {
             bail!(
@@ -234,7 +291,7 @@ pub fn serve(control: Arc<Control>) -> Result<Server> {
             }
         }
     });
-    Ok(Server { path })
+    Ok(Server { path, _lock: lock })
 }
 
 fn answer(control: &Control, mut stream: UnixStream) -> Result<()> {

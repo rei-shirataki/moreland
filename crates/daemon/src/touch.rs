@@ -319,10 +319,13 @@ impl TouchInjector {
             });
         }
         // One write per frame, so the kernel sees the events together.
-        match self.file.write(&bytes) {
-            Ok(n) if n == bytes.len() => Ok(()),
-            Ok(n) => bail!("short uinput write: {n} of {} bytes", bytes.len()),
-            Err(e) => Err(e).context("writing to uinput"),
+        loop {
+            match self.file.write(&bytes) {
+                Ok(n) if n == bytes.len() => return Ok(()),
+                Ok(n) => bail!("short uinput write: {n} of {} bytes", bytes.len()),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e).context("writing to uinput"),
+            }
         }
     }
 }

@@ -25,7 +25,12 @@ say "Installing the user service to $UNIT_DIR"
 mkdir -p "$UNIT_DIR"
 sed "s|ExecStart=%h/.local/bin/moreland|ExecStart=$BIN_DIR/moreland|" \
     "$REPO/systemd/moreland.service" > "$UNIT_DIR/moreland.service"
-systemctl --user daemon-reload
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user daemon-reload \
+        || warn "systemctl --user daemon-reload failed; reload it from your graphical session"
+else
+    warn "systemctl not found; skipping systemd user unit reload"
+fi
 
 # The desktop entry exists for exactly one reason: KWin only advertises
 # zkde_screencast_unstable_v1 to a client that declares it. It does nothing on

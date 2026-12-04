@@ -297,7 +297,9 @@ pub fn run(target: &Target, config: &Config, shutdown: &AtomicBool) -> Result<()
             // instance from a previous run would keep it bound and answer with
             // a dead surface.
             let _ = adb::shell(serial, &format!("am force-stop {APP_PACKAGE}"));
-            std::thread::sleep(Duration::from_millis(500));
+            if !sleep_unless(Duration::from_millis(500), shutdown) {
+                return Ok(());
+            }
 
             // Wake the tablet first. A sleeping or locked device starts the
             // activity without ever making it visible, so no surface is created
@@ -305,7 +307,9 @@ pub fn run(target: &Target, config: &Config, shutdown: &AtomicBool) -> Result<()
             // looks like a crash but is just a dark screen.
             let _ = adb::shell(serial, "input keyevent KEYCODE_WAKEUP");
             let _ = adb::shell(serial, "wm dismiss-keyguard");
-            std::thread::sleep(Duration::from_millis(400));
+            if !sleep_unless(Duration::from_millis(400), shutdown) {
+                return Ok(());
+            }
 
             adb::shell(
                 serial,
@@ -317,7 +321,9 @@ pub fn run(target: &Target, config: &Config, shutdown: &AtomicBool) -> Result<()
                 ),
             )
             .context("launching the display app")?;
-            std::thread::sleep(Duration::from_millis(2500));
+            if !sleep_unless(Duration::from_millis(2500), shutdown) {
+                return Ok(());
+            }
             Some(forward)
         }
         None => None,
@@ -403,6 +409,8 @@ pub fn run(target: &Target, config: &Config, shutdown: &AtomicBool) -> Result<()
     let last_ack: Arc<Mutex<Instant>> = Arc::new(Mutex::new(Instant::now()));
     // The device's latest reported display size, until the loop acts on it.
     let reported: Arc<Mutex<Option<(u16, u16)>>> = Arc::new(Mutex::new(None));
+    // Wakes the capture loop when `reported` changes on an idle screen.
+    let resize_pending = Arc::new(AtomicBool::new(false));
     // Set by the device when it rebuilt its decoder; the capture loop turns it
     // into a forced keyframe on whichever encoder is current.
     let keyframe_wanted = Arc::new(AtomicBool::new(false));
@@ -441,6 +449,7 @@ pub fn run(target: &Target, config: &Config, shutdown: &AtomicBool) -> Result<()
         let round_trips = Arc::clone(&round_trips);
         let alive = Arc::clone(&alive);
         let reported = Arc::clone(&reported);
+        let resize_pending = Arc::clone(&resize_pending);
         let keyframe_wanted = Arc::clone(&keyframe_wanted);
         let record_stats = config.stats;
         std::thread::spawn(move || {
@@ -450,7 +459,11 @@ pub fn run(target: &Target, config: &Config, shutdown: &AtomicBool) -> Result<()
             let mut chunk = [0u8; 256];
             'read: while alive.load(Ordering::Relaxed) {
                 match reader.read(&mut chunk) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        tracing::info!("device closed the transport connection");
+                        alive.store(false, Ordering::Relaxed);
+                        break;
+                    }
                     Ok(n) => {
                         pending.extend_from_slice(&chunk[..n]);
                         let mut consumed = 0usize;
@@ -475,6 +488,7 @@ pub fn run(target: &Target, config: &Config, shutdown: &AtomicBool) -> Result<()
                                                 && (100..=10_000).contains(&height)
                                             {
                                                 *reported.lock().unwrap() = Some((width, height));
+                                                resize_pending.store(true, Ordering::Relaxed);
                                             } else {
                                                 tracing::warn!(
                                                     "ignoring invalid orientation dimensions: {width}x{height}"
@@ -500,6 +514,7 @@ pub fn run(target: &Target, config: &Config, shutdown: &AtomicBool) -> Result<()
                                 Err(e) => {
                                     // No framing to resynchronise on.
                                     tracing::warn!("device sent garbage, closing: {e:#}");
+                                    alive.store(false, Ordering::Relaxed);
                                     break 'read;
                                 }
                             }
@@ -509,9 +524,15 @@ pub fn run(target: &Target, config: &Config, shutdown: &AtomicBool) -> Result<()
                     Err(e)
                         if matches!(
                             e.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::Interrupted
                         ) => {}
-                    Err(_) => break,
+                    Err(e) => {
+                        tracing::warn!("transport read failed, closing: {e}");
+                        alive.store(false, Ordering::Relaxed);
+                        break;
+                    }
                 }
             }
         })
@@ -580,9 +601,10 @@ pub fn run(target: &Target, config: &Config, shutdown: &AtomicBool) -> Result<()
             let mut sender = sender.take().expect("sender is returned by every drain");
             let encoder = Arc::clone(&encoder);
             let running = Arc::clone(&running);
+            let alive = Arc::clone(&alive);
             let in_flight = Arc::clone(&in_flight);
             std::thread::spawn(move || -> (Sender, Result<()>) {
-                while running.load(Ordering::Relaxed) {
+                while running.load(Ordering::Relaxed) && alive.load(Ordering::Relaxed) {
                     match encoder.pull_packet(Duration::from_millis(100)) {
                         Ok(Some(p)) => {
                             in_flight.lock().unwrap().push(p.pts_ns, Instant::now());
@@ -604,15 +626,32 @@ pub fn run(target: &Target, config: &Config, shutdown: &AtomicBool) -> Result<()
         };
 
         let exit = (|| -> Result<Exit> {
-            while !shutdown.load(Ordering::Relaxed) && running.load(Ordering::Relaxed) {
+            while !shutdown.load(Ordering::Relaxed)
+                && running.load(Ordering::Relaxed)
+                && alive.load(Ordering::Relaxed)
+            {
                 if let Some(target) = wanted_size(size) {
+                    resize_pending.store(false, Ordering::Relaxed);
                     return Ok(Exit::Resize(target));
                 }
                 let Some(timing) = capture.capture_frame_until(|| {
-                    shutdown.load(Ordering::Relaxed) || !running.load(Ordering::Relaxed)
+                    shutdown.load(Ordering::Relaxed)
+                        || !running.load(Ordering::Relaxed)
+                        || !alive.load(Ordering::Relaxed)
+                        || resize_pending.load(Ordering::Relaxed)
                 })?
                 else {
-                    break;
+                    if shutdown.load(Ordering::Relaxed)
+                        || !running.load(Ordering::Relaxed)
+                        || !alive.load(Ordering::Relaxed)
+                    {
+                        break;
+                    }
+                    resize_pending.store(false, Ordering::Relaxed);
+                    if let Some(target) = wanted_size(size) {
+                        return Ok(Exit::Resize(target));
+                    }
+                    continue;
                 };
                 let slot = index;
                 index += 1;
@@ -768,6 +807,19 @@ fn report(trips: &RoundTrips, frames: u64, dropped: u64, max_in_flight: usize, b
     println!("    max       {:>8.2} ms", ms(trips[trips.len() - 1]));
 }
 
+/// Sleep up to `duration`, returning `false` early if `shutdown` is raised.
+fn sleep_unless(duration: Duration, shutdown: &AtomicBool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < duration {
+        if shutdown.load(Ordering::Relaxed) {
+            return false;
+        }
+        let remaining = duration.saturating_sub(start.elapsed());
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+    !shutdown.load(Ordering::Relaxed)
+}
+
 fn compute_wanted_size(
     can_resize: bool,
     reported: Option<(u16, u16)>,
@@ -844,5 +896,20 @@ mod tests {
     fn wanted_size_noop_when_dimensions_match() {
         let res = compute_wanted_size(true, Some((1920, 1200)), None, 1920, (1920, 1200));
         assert_eq!(res, None);
+    }
+
+    #[test]
+    fn sleep_unless_returns_early_on_shutdown() {
+        let shutdown = AtomicBool::new(false);
+        let start = Instant::now();
+        let completed = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                shutdown.store(true, Ordering::Relaxed);
+            });
+            sleep_unless(Duration::from_secs(5), &shutdown)
+        });
+        assert!(!completed);
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }
