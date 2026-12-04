@@ -98,8 +98,9 @@ host's x86-64 and the tablet's ARMv8).
 
 **The connection must be authenticated before anything else is sent.** The
 daemon creates no virtual output and sends no pixels until the TLS handshake
-has completed against a pinned client certificate. An unpaired peer gets only a
-completed TLS handshake that tells it nothing, then a closed socket.
+has completed against a pinned client certificate. Outside the pairing window,
+an unpaired peer is rejected during the TLS handshake (`certificate_unknown`)
+before any application data is exchanged.
 
 ### Pairing: numeric comparison
 
@@ -107,22 +108,28 @@ Pairing has to establish both pins without a camera (a QR code would need the
 `CAMERA` permission) and without a PAKE library (none ships with Android). It
 uses the scheme Bluetooth calls *numeric comparison*:
 
-1. On the host, `moreland pair` asks the running daemon (over a Unix socket in
-   `$XDG_RUNTIME_DIR`) to open a **pairing window** for 120 s. Outside that
-   window, unpinned certificates are rejected at the handshake.
+1. On the host, `moreland pair` asks the running daemon (over the existing
+   control socket `$XDG_RUNTIME_DIR/moreland.sock`) to open a **pairing
+   window** for 120 s. Outside that window, unpinned certificates are rejected
+   at the handshake. At most one pairing attempt is allowed per window; any
+   mismatch, cancel, or failed connection closes the window immediately so an
+   attacker cannot make repeated guesses within the 120 s window.
 2. On the tablet, the user picks the host. The app connects with TLS, accepting
    the host's certificate *provisionally*; the daemon accepts the tablet's
    certificate provisionally because the window is open.
-3. Inside the encrypted channel: host sends `commit = SHA-256(Nh)`; tablet sends
-   `Nt`; host reveals `Nh`; tablet checks the commitment.
-4. Both compute `SAS = SHA-256(fp_host ‖ fp_tablet ‖ Nh ‖ Nt) mod 10⁶` and show
-   it — six digits in the terminal and on the tablet.
+3. Inside the encrypted channel (with 32-byte random nonces `Nh` and `Nt`):
+   host sends `commit = SHA-256("moreland-pair-v1" ‖ fp_host ‖ Nh)`; tablet
+   sends `Nt`; host reveals `Nh`; tablet verifies the commitment.
+4. Both compute
+   `SAS = u32_be(SHA-256("moreland-sas-v1" ‖ fp_host ‖ fp_tablet ‖ Nh ‖ Nt)[0..4]) mod 10⁶`
+   and display it zero-padded to six digits in the terminal and on the tablet.
 5. The user confirms on **both** sides. Only then does each side store the
    other's fingerprint. Any mismatch, cancel, or timeout stores nothing.
 
-The commitment in step 3 is what makes six digits enough: a man in the middle
-must choose its certificates before it learns `Nh`, so it gets one 1-in-10⁶
-guess per attempt rather than an offline search for a matching code.
+The domain-separated commitment in step 3 is what makes six digits enough: a
+man in the middle must commit to its certificate before it learns `Nh`, and
+closing the window on the first failed attempt limits it to one 1-in-10⁶ guess
+per user-initiated pairing rather than an offline search or online brute force.
 
 `moreland unpair <name>` and `moreland paired` manage the host list; the app has
 a matching "forget" action. Revoking a tablet on the host is immediate: its
@@ -161,22 +168,22 @@ learns through `adb shell` into the stream, so both transports can share it.
 | Today (`adb shell`) | Wireless replacement |
 |---|---|
 | `pm list packages` (is the app installed?) | not needed: the app is the one connecting |
-| `wm size` (panel size → stream resolution) | `HELLO.display` |
+| `wm size` + `dumpsys window displays` (panel size and current rotation → stream resolution) | `HELLO.display` (current, already-rotated display dimensions) |
 | `getprop ro.board.platform` (hi6250 tuning) | `HELLO.board` from `Build.HARDWARE` / `Build.SOC_MODEL` (API 31+) |
 | `am force-stop`, `am start`, wake, dismiss keyguard | not needed: the user opened the app |
 | `track-devices` (plug / unplug) | TLS connect / `BYE` / heartbeat timeout |
 
 ### New messages
 
-Device → host gains two tags, alongside ACK `0x01`, TOUCH `0x02` and
-ORIENTATION `0x03`:
+Device → host gains two tags, alongside ACK `0x01`, TOUCH `0x02`, ORIENTATION
+`0x03`, and KEYFRAME `0x04`:
 
 ```text
-HELLO   tag 0x04, len u16, then:
+HELLO   tag 0x05, len u16, then:
           version u16, display_w u16, display_h u16,
           max_decode_fps u16, board_len u8, board utf-8, name_len u8, name utf-8
         sent once, first, before the host sends anything
-PING    tag 0x05, seq u32       sent every 500 ms
+PING    tag 0x06, seq u32       sent every 500 ms
 ```
 
 Host → device today needs no tags: the first four bytes are either a frame
@@ -226,9 +233,12 @@ available rate changes by the second.
 - **Do not resume blindly after a stall.** `ACK_STALL` currently clears the
   in-flight set after 250 ms without an ack, which on Wi-Fi would pour frames
   into a link that is still stalled. On the wireless transport it becomes
-  conditional on `PONG`s still arriving: a live link with no acks means the
-  surface is gone (resume, as today); a link with no `PONG`s either means the
-  network is stalled (keep holding).
+  conditional on **both** link liveness (recent `PING`s arriving from the
+  tablet) **and** downlink headroom (the send socket remaining writable under
+  `TCP_NOTSENT_LOWAT`, since inbound `PING`s alone cannot detect one-way
+  host→tablet congestion): a live, uncongested link with no acks means the
+  surface is gone (resume, as today); a stalled send queue or missing `PING`s
+  means the network is stalled (keep holding).
 - **Adaptive bitrate.** Start at 12 Mbps / 60 fps on Wi-Fi (an estimate, to be
   replaced by Phase 0 data), lower by 25% when the median round trip rises
   above twice the session's baseline for a second, and raise by 10% after 10 s
@@ -236,9 +246,10 @@ available rate changes by the second.
   `bitrate` while playing must be verified; if not, the fallback is changing it
   only at the next encoder rebuild.
 - **Tablet Wi-Fi power save.** While streaming, the app holds a
-  `WifiManager.WifiLock` in `WIFI_MODE_FULL_LOW_LATENCY` (API 29+). Power save
-  and background scans are the classic source of 100 ms+ spikes. This needs
-  the `WAKE_LOCK` permission.
+  `WifiManager.WifiLock` in `WIFI_MODE_FULL_LOW_LATENCY` (API 29+) — already
+  implemented for wireless ADB (`WIRELESS_EXTRA`) using the `WAKE_LOCK`
+  permission, and reused directly here. Power save and background scans are
+  the classic source of 100 ms+ spikes.
 - **Host Wi-Fi.** A wired host is strongly preferred. If the host itself is on
   Wi-Fi, the doctor script reports whether power save is on (`iw dev <if> get
   power_save`).
@@ -246,16 +257,15 @@ available rate changes by the second.
 ## Daemon changes
 
 `session::run` currently takes a serial and calls `adb` throughout. It becomes
-transport-agnostic behind a small trait:
+transport-agnostic behind a small message-level trait (so both a split TCP
+socket and a single-thread `rustls` I/O loop fit behind the same interface):
 
 ```rust
 trait Link {
     /// Display size, board and decoder limits, from HELLO.
     fn device(&self) -> &DeviceInfo;
-    /// The connected byte stream (adb-forwarded TCP, or TLS).
-    fn stream(&mut self) -> &mut dyn Duplex;
-    /// Transport-specific teardown: `am force-stop` for adb, BYE for Wi-Fi.
-    fn close(self);
+    /// Split into independent frame-send and device-message-receive halves.
+    fn split(self) -> (Box<dyn LinkSender>, Box<dyn LinkReceiver>);
 }
 ```
 
@@ -297,9 +307,9 @@ feature so a USB-only build stays as small as it is now.
   host picker — discovered hosts, paired ones first, plus "enter address". With
   a paired host present, connect to it automatically, so opening the app is
   enough.
-- **Permissions.** `INTERNET` and `WAKE_LOCK` (both normal, granted at
-  install), and `ACCESS_NETWORK_STATE` to tell the user when they are not on
-  Wi-Fi. The README's claim that the app requests no permissions has to change.
+- **Permissions.** `INTERNET` and `ACCESS_NETWORK_STATE` (both normal, granted
+  at install) alongside the existing `WAKE_LOCK`, so the app can open sockets
+  and tell the user when they are not on Wi-Fi.
 - **Session end.** Without `am force-stop` from the host, a `BYE` or timeout
   returns the app to the host picker instead of closing it.
 - **Battery.** Without a cable the tablet is not charging. The status overlay
@@ -379,9 +389,9 @@ encoding from GStreamer to raw libva.
 
 ## Decisions needed
 
-1. **Is adding `INTERNET` to the app acceptable?** "No permissions at all" is a
-   headline security property today. A separate build flavour (`usb`/`wireless`)
-   could keep the USB-only APK permission-free.
+1. **Is adding `INTERNET` to the app acceptable?** Today the app holds only
+   `WAKE_LOCK` and has no network permission. A separate build flavour
+   (`usb`/`wireless`) could keep the USB-only APK free of `INTERNET`.
 2. **Is Phase 0 enough?** If Wireless debugging measures well, maybe B is not
    needed at all.
 3. **Grace period length** (15 s proposed) and whether the auto-connect on app
