@@ -15,8 +15,8 @@ use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::time::Duration;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const INFO_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const INFO_TIMEOUT: Duration = Duration::from_secs(3);
 /// Upper bound on the initial `DeviceInfo` message so a malformed peer cannot
 /// grow `pending` without limit.
 const MAX_INFO_BYTES: usize = 1024;

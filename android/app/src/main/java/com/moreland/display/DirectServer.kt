@@ -9,6 +9,7 @@ import android.os.Build
 import android.util.Log
 import java.io.DataInputStream
 import java.io.IOException
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
@@ -42,6 +43,7 @@ class DirectServer(
     private val nsd = appContext.getSystemService(Context.NSD_SERVICE) as NsdManager
     private val connectionSlots = Semaphore(MAX_CONCURRENT_CONNECTIONS)
     private val pairLock = Any()
+    private val advertiseLock = Any()
 
     @Volatile private var running = false
     @Volatile private var server: ServerSocket? = null
@@ -69,14 +71,15 @@ class DirectServer(
         running = true
         if (hosts.isEmpty()) pairingCode = Pairing.newCode()
         Thread(::acceptLoop, "moreland-direct").start()
-        advertise()
     }
 
     fun stop() {
         running = false
         runCatching { server?.close() }
-        registration?.let { runCatching { nsd.unregisterService(it) } }
-        registration = null
+        synchronized(advertiseLock) {
+            registration?.let { runCatching { nsd.unregisterService(it) } }
+            registration = null
+        }
     }
 
     /** Whether any host is paired, for the idle screen. */
@@ -106,14 +109,20 @@ class DirectServer(
 
     private fun acceptLoop() {
         while (running) {
+            var listener: SSLServerSocket? = null
             try {
-                val listener = sslContext().serverSocketFactory
-                    .createServerSocket(Protocol.DIRECT_PORT) as SSLServerSocket
+                // Create unbound so SO_REUSEADDR takes effect before bind().
+                listener = sslContext().serverSocketFactory
+                    .createServerSocket() as SSLServerSocket
+                listener.reuseAddress = true
                 listener.needClientAuth = true
                 listener.enabledProtocols = arrayOf("TLSv1.3")
-                listener.reuseAddress = true
+                listener.bind(InetSocketAddress(Protocol.DIRECT_PORT))
                 server = listener
                 Log.i(TAG, "direct: listening on ${Protocol.DIRECT_PORT}")
+                // Advertise only after the socket is bound so the host never
+                // races mDNS against bind() and enters a retry backoff.
+                advertise()
                 while (running) {
                     val socket = listener.accept() as SSLSocket
                     if (!connectionSlots.tryAcquire()) {
@@ -134,7 +143,8 @@ class DirectServer(
                 Log.w(TAG, "direct: accept loop error: ${e.message}")
                 runCatching { Thread.sleep(1000) }
             } finally {
-                runCatching { server?.close() }
+                runCatching { listener?.close() }
+                if (server === listener) server = null
             }
         }
     }
@@ -142,6 +152,7 @@ class DirectServer(
     private fun handle(socket: SSLSocket) {
         var keepOpen = false
         try {
+            socket.tcpNoDelay = true
             socket.soTimeout = HANDSHAKE_TIMEOUT_MS
             socket.startHandshake()
             val host = socket.session.peerCertificates[0].encoded.let(DeviceIdentity::sha256)
@@ -194,29 +205,31 @@ class DirectServer(
 
     /** (Re)publish this tablet over mDNS, with or without the pairing flag. */
     private fun advertise() {
-        if (!running) return
-        registration?.let { runCatching { nsd.unregisterService(it) } }
-        val info = NsdServiceInfo().apply {
-            serviceName = Build.MODEL.replace(Regex("[^A-Za-z0-9 _-]"), "")
-            serviceType = Protocol.MDNS_SERVICE
-            port = Protocol.DIRECT_PORT
-            setAttribute("fp", DeviceIdentity.hex(DeviceIdentity.fingerprint()))
-            if (pairingCode != null) setAttribute("pairing", "1")
-        }
-        val listener = object : NsdManager.RegistrationListener {
-            override fun onServiceRegistered(info: NsdServiceInfo) {
-                Log.i(TAG, "direct: advertising as ${info.serviceName}")
+        synchronized(advertiseLock) {
+            if (!running) return
+            registration?.let { runCatching { nsd.unregisterService(it) } }
+            val info = NsdServiceInfo().apply {
+                serviceName = Build.MODEL.replace(Regex("[^A-Za-z0-9 _-]"), "")
+                serviceType = Protocol.MDNS_SERVICE
+                port = Protocol.DIRECT_PORT
+                setAttribute("fp", DeviceIdentity.hex(DeviceIdentity.fingerprint()))
+                if (pairingCode != null) setAttribute("pairing", "1")
             }
+            val listener = object : NsdManager.RegistrationListener {
+                override fun onServiceRegistered(info: NsdServiceInfo) {
+                    Log.i(TAG, "direct: advertising as ${info.serviceName}")
+                }
 
-            override fun onRegistrationFailed(info: NsdServiceInfo, error: Int) {
-                Log.w(TAG, "direct: mDNS registration failed ($error)")
+                override fun onRegistrationFailed(info: NsdServiceInfo, error: Int) {
+                    Log.w(TAG, "direct: mDNS registration failed ($error)")
+                }
+
+                override fun onServiceUnregistered(info: NsdServiceInfo) {}
+                override fun onUnregistrationFailed(info: NsdServiceInfo, error: Int) {}
             }
-
-            override fun onServiceUnregistered(info: NsdServiceInfo) {}
-            override fun onUnregistrationFailed(info: NsdServiceInfo, error: Int) {}
+            registration = listener
+            runCatching { nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener) }
+                .onFailure { Log.w(TAG, "direct: mDNS registration failed: ${it.message}") }
         }
-        registration = listener
-        runCatching { nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener) }
-            .onFailure { Log.w(TAG, "direct: mDNS registration failed: ${it.message}") }
     }
 }

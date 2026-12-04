@@ -455,13 +455,28 @@ fn main() -> Result<()> {
             None
         }
     };
+    let mut seen_discovery_rev = discovery.as_ref().map_or(0, discovery::Discovery::revision);
     let trust_dir = transport::tls::Identity::default_dir().ok();
 
     while !shutdown.load(Ordering::Relaxed) {
+        let current_discovery_rev = discovery.as_ref().map_or(0, discovery::Discovery::revision);
+        let discovery_changed = current_discovery_rev != seen_discovery_rev;
+        if discovery_changed {
+            seen_discovery_rev = current_discovery_rev;
+            announced_idle = false;
+            consecutive_failures = 0;
+        }
+
         // Short timeout: absence of an update is normal and just means the
         // list still stands. Drain any queued updates so we act on the latest
-        // snapshot after a long session.
-        match tracker.latest_update(Duration::from_millis(500)) {
+        // snapshot after a long session. When mDNS just reported a change,
+        // avoid blocking on ADB so a Wi-Fi tablet connects immediately.
+        let tracker_wait = if discovery_changed {
+            Duration::from_millis(1)
+        } else {
+            Duration::from_millis(150)
+        };
+        match tracker.latest_update(tracker_wait) {
             Ok(Some(update)) => {
                 // Wi-Fi goes through the direct path; a wireless-debugging
                 // entry for the same tablet would only be a second route.
@@ -591,12 +606,18 @@ fn main() -> Result<()> {
 
         // Back off when sessions keep failing immediately — an unplugged
         // cable, an uninstalled app, a tablet that never wakes — instead of
-        // spinning on `am start` and hyprctl.
+        // spinning on `am start` and hyprctl. A fresh mDNS resolution wakes
+        // this wait immediately so reopening the tablet app connects at once.
         let backoff = Duration::from_secs(2 * u64::from(consecutive_failures.min(8)).max(1));
         if consecutive_failures > 2 {
             tracing::info!("retrying in {}s", backoff.as_secs());
         }
-        sleep_with_shutdown(backoff, &shutdown);
+        sleep_until(backoff, || {
+            shutdown.load(Ordering::Relaxed)
+                || discovery
+                    .as_ref()
+                    .is_some_and(|d| d.revision() != seen_discovery_rev)
+        });
     }
 
     tracing::info!("shutting down");
@@ -604,13 +625,17 @@ fn main() -> Result<()> {
 }
 
 fn sleep_with_shutdown(duration: Duration, shutdown: &AtomicBool) {
+    sleep_until(duration, || shutdown.load(Ordering::Relaxed));
+}
+
+fn sleep_until(duration: Duration, mut wake: impl FnMut() -> bool) {
     let start = std::time::Instant::now();
     while start.elapsed() < duration {
-        if shutdown.load(Ordering::Relaxed) {
+        if wake() {
             break;
         }
         let remaining = duration.saturating_sub(start.elapsed());
-        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
     }
 }
 
@@ -729,6 +754,20 @@ mod tests {
                 shutdown.store(true, Ordering::Relaxed);
             });
             sleep_with_shutdown(Duration::from_secs(5), &shutdown);
+        });
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn sleep_until_wakes_early_on_discovery_change() {
+        let rev = std::sync::atomic::AtomicU64::new(0);
+        let start = std::time::Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                rev.fetch_add(1, Ordering::Relaxed);
+            });
+            sleep_until(Duration::from_secs(5), || rev.load(Ordering::Relaxed) != 0);
         });
         assert!(start.elapsed() < Duration::from_secs(1));
     }

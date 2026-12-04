@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use transport::tls::{parse_fingerprint, Fingerprint};
@@ -28,6 +29,34 @@ pub struct Found {
 pub struct Discovery {
     daemon: ServiceDaemon,
     found: Arc<Mutex<HashMap<String, Found>>>,
+    /// Bumped whenever a service is resolved or removed so the main loop can
+    /// wake up immediately instead of waiting out a backoff or poll interval.
+    revision: Arc<AtomicU64>,
+}
+
+/// Pick the best connectable IP from an mDNS resolution.
+///
+/// Prefers IPv4 (what the Android app listens on and what needs no scope ID).
+/// Link-local IPv6 (`fe80::/10`) is skipped because `to_ip_addr` strips the
+/// interface scope ID, so connecting to it always fails or times out.
+fn select_ip(ips: impl IntoIterator<Item = IpAddr>) -> Option<IpAddr> {
+    let mut usable: Vec<IpAddr> = ips
+        .into_iter()
+        .filter(|ip| {
+            if ip.is_loopback() || ip.is_unspecified() {
+                return false;
+            }
+            match ip {
+                IpAddr::V4(_) => true,
+                IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) != 0xfe80,
+            }
+        })
+        .collect();
+    usable.sort_by_key(|ip| match ip {
+        IpAddr::V4(v4) => (0u8, IpAddr::V4(*v4)),
+        IpAddr::V6(v6) => (1u8, IpAddr::V6(*v6)),
+    });
+    usable.into_iter().next()
 }
 
 impl Discovery {
@@ -37,7 +66,9 @@ impl Discovery {
             .browse(protocol::MDNS_SERVICE)
             .context("browsing for tablets")?;
         let found: Arc<Mutex<HashMap<String, Found>>> = Arc::default();
+        let revision = Arc::new(AtomicU64::new(0));
         let shared = Arc::clone(&found);
+        let shared_rev = Arc::clone(&revision);
         std::thread::Builder::new()
             .name("moreland-mdns".into())
             .spawn(move || {
@@ -45,14 +76,11 @@ impl Discovery {
                 while let Ok(event) = events.recv() {
                     match event {
                         ServiceEvent::ServiceResolved(service) => {
-                            // Prefer IPv4: it is what the app listens on and
-                            // link-local IPv6 needs a scope to connect.
-                            let ip = service
-                                .get_addresses()
-                                .iter()
-                                .map(|a| a.to_ip_addr())
-                                .min_by_key(|ip| matches!(ip, IpAddr::V6(_)));
-                            let Some(ip) = ip else { continue };
+                            let Some(ip) =
+                                select_ip(service.get_addresses().iter().map(|a| a.to_ip_addr()))
+                            else {
+                                continue;
+                            };
                             let name = service
                                 .get_fullname()
                                 .split("._moreland")
@@ -71,16 +99,28 @@ impl Discovery {
                                 .lock()
                                 .unwrap()
                                 .insert(service.get_fullname().to_string(), entry);
+                            shared_rev.fetch_add(1, Ordering::Relaxed);
                         }
-                        ServiceEvent::ServiceRemoved(_, fullname) => {
-                            shared.lock().unwrap().remove(&fullname);
+                        ServiceEvent::ServiceRemoved(_, fullname)
+                            if shared.lock().unwrap().remove(&fullname).is_some() =>
+                        {
+                            shared_rev.fetch_add(1, Ordering::Relaxed);
                         }
                         _ => {}
                     }
                 }
             })
             .context("starting the mDNS listener thread")?;
-        Ok(Self { daemon, found })
+        Ok(Self {
+            daemon,
+            found,
+            revision,
+        })
+    }
+
+    /// Monotonic counter bumped on every mDNS service resolution or removal.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Relaxed)
     }
 
     pub fn snapshot(&self) -> Vec<Found> {
@@ -99,7 +139,7 @@ impl Discovery {
             if Instant::now() >= deadline {
                 return None;
             }
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 }
@@ -107,5 +147,24 @@ impl Discovery {
 impl Drop for Discovery {
     fn drop(&mut self) {
         let _ = self.daemon.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn select_ip_prefers_ipv4_and_skips_link_local_ipv6() {
+        let link_local = IpAddr::V6("fe80::1".parse::<Ipv6Addr>().unwrap());
+        let global_v6 = IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap());
+        let v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        assert_eq!(select_ip([link_local]), None);
+        assert_eq!(select_ip([loopback, link_local]), None);
+        assert_eq!(select_ip([link_local, global_v6]), Some(global_v6));
+        assert_eq!(select_ip([global_v6, link_local, v4]), Some(v4));
     }
 }

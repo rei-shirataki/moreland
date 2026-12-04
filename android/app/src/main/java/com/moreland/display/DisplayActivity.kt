@@ -79,7 +79,6 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
             it.start()
         }
         direct = DirectServer(this, stream!!) { runOnUiThread { refreshStatus() } }
-            .also { it.start() }
         // Tapping the waiting screen starts pairing with another computer.
         status.setOnClickListener { direct?.startPairing() }
         surfaceView.holder.addCallback(this)
@@ -211,6 +210,20 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
         // The view no longer receives the matching ups for contacts in flight.
         stream?.releaseTouches()
         stream?.setSurface(null)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        // Advertise and accept Wi-Fi connections only while the activity is
+        // visible: advertising in the background makes the host connect into a
+        // 5-second surface timeout and back off up to 16 seconds, and
+        // re-registering on return immediately wakes the host daemon.
+        direct?.start()
+    }
+
+    override fun onStop() {
+        direct?.stop()
+        super.onStop()
     }
 
     override fun onResume() {
