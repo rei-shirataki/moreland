@@ -39,7 +39,7 @@ object Protocol {
     fun isTrustedPeer(uid: Int): Boolean = uid == SHELL_UID || uid == ROOT_UID
 
     private const val MAGIC = 0x4D524C44 // "MRLD"
-    const val VERSION = 3
+    const val VERSION = 4
 
     const val STREAM_HEADER_LEN = 16
     const val FRAME_HEADER_LEN = 16
@@ -137,6 +137,18 @@ object Protocol {
     const val TAG_TOUCH = 0x02
     const val TAG_ORIENTATION = 0x03
     const val TAG_KEYFRAME = 0x04
+    const val TAG_INFO = 0x05
+
+    /** TCP port for direct (non-adb) connections; mirrors `protocol::DIRECT_PORT`. */
+    const val DIRECT_PORT = 27184
+
+    /** Android's NSD wants the type without the `.local.` suffix. */
+    const val MDNS_SERVICE = "_moreland._tcp."
+
+    /** First byte the host sends on a direct connection. */
+    const val ROLE_VIDEO = 'V'.code
+    const val ROLE_CONTROL = 'C'.code
+    const val ROLE_PAIRING = 'P'.code
 
     /** Touch coordinates run 0..TOUCH_EXTENT across the streamed image. */
     const val TOUCH_EXTENT = 65535
@@ -182,4 +194,17 @@ object Protocol {
         (height ushr 8).toByte(),
         height.toByte(),
     )
+
+    /** What the host would otherwise read with `getprop` and `wm size`. */
+    fun encodeInfo(width: Int, height: Int, board: String): ByteArray {
+        val name = board.toByteArray(Charsets.UTF_8).let { it.copyOf(minOf(it.size, 64)) }
+        return byteArrayOf(
+            TAG_INFO.toByte(),
+            (width ushr 8).toByte(),
+            width.toByte(),
+            (height ushr 8).toByte(),
+            height.toByte(),
+            name.size.toByte(),
+        ) + name
+    }
 }

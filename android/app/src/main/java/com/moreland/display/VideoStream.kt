@@ -10,11 +10,17 @@ import android.net.LocalSocketAddress
 import android.os.Build
 import android.util.Log
 import android.view.Surface
+import android.os.Build as AndroidBuild
+import java.io.Closeable
 import java.io.DataInputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
+import java.net.Socket
+import java.security.MessageDigest
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 
 /**
  * Accepts one host connection at a time on an abstract Unix socket, decodes the
@@ -48,7 +54,15 @@ class VideoStream(private val socketName: String) {
     /** The live decoder, so its output surface can be swapped in place. */
     @Volatile private var codec: MediaCodec? = null
     @Volatile private var serverSocket: LocalServerSocket? = null
-    @Volatile private var client: LocalSocket? = null
+    @Volatile private var client: Closeable? = null
+    /** Direct (Wi-Fi) control connection and its authenticated host fingerprint. */
+    private val controlLock = Any()
+    @Volatile private var control: Socket? = null
+    @Volatile private var controlHost: ByteArray? = null
+    /** Ensures USB and direct Wi-Fi cannot drive the decoder concurrently. */
+    private val sessionLock = ReentrantLock()
+    /** Size to report in the device info; set by the activity. */
+    @Volatile var sizeProvider: () -> Pair<Int, Int> = { 1920 to 1200 }
     @Volatile private var thread: Thread? = null
     @Volatile private var ackThread: Thread? = null
     /** Set by the codec callback when the decoder died; the session loop rebuilds it. */
@@ -66,7 +80,7 @@ class VideoStream(private val socketName: String) {
     private val activeTouches = BooleanArray(Protocol.MAX_TOUCH_SLOTS)
 
     /** True only while a connection is being served; touches are dropped otherwise. */
-    @Volatile private var connected = false
+    @Volatile var connected = false; private set
 
     @Volatile var framesDecoded: Long = 0; private set
     @Volatile var lastError: String? = null; private set
@@ -130,6 +144,60 @@ class VideoStream(private val socketName: String) {
     }
 
     /**
+     * `ro.board.platform`, which is what the host tunes by (`hi6250`); it is not
+     * `Build.BOARD`. Empty when it cannot be read.
+     */
+    private fun boardPlatform(): String = runCatching {
+        val process = ProcessBuilder("getprop", "ro.board.platform").start()
+        process.inputStream.bufferedReader().use { it.readText().trim() }
+    }.getOrDefault(AndroidBuild.BOARD)
+
+    /** Take the host's control connection and tell it about this tablet. */
+    fun attachControl(socket: Socket, host: ByteArray) {
+        val (width, height) = displaySize ?: sizeProvider()
+        socket.getOutputStream().apply {
+            write(Protocol.encodeInfo(width, height, boardPlatform()))
+            flush()
+        }
+        val previous = synchronized(controlLock) {
+            val prev = control
+            control = socket
+            controlHost = host.copyOf()
+            prev
+        }
+        runCatching { previous?.close() }
+    }
+
+    /** Serve one direct session: frames in on [video], acks and touches out on the control socket. */
+    fun runDirect(video: Socket, host: ByteArray) {
+        val activeControl = synchronized(controlLock) {
+            val current = control ?: throw IOException("no control connection")
+            val expectedHost = controlHost
+            if (expectedHost == null || !MessageDigest.isEqual(expectedHost, host)) {
+                throw IOException("video connection host does not match control connection")
+            }
+            current
+        }
+        if (!sessionLock.tryLock()) {
+            throw IOException("another session is already active")
+        }
+        client = video
+        try {
+            session(video.getInputStream(), activeControl.getOutputStream())
+        } finally {
+            client = null
+            runCatching { activeControl.close() }
+            synchronized(controlLock) {
+                if (this.control === activeControl) {
+                    this.control = null
+                    this.controlHost = null
+                }
+            }
+            sessionLock.unlock()
+        }
+    }
+
+    /**
      * Tell the host the display is now this size, so it can resize the virtual
      * output to match. Safe to call at any time; the latest size is also sent
      * when a host connects.
@@ -149,11 +217,18 @@ class VideoStream(private val socketName: String) {
         running = false
         val server = serverSocket
         val activeClient = client
+        val activeControl = synchronized(controlLock) {
+            val prev = control
+            control = null
+            controlHost = null
+            prev
+        }
         val streamThread = thread
         val writerThread = ackThread
         thread = null
         ackThread = null
         runCatching { activeClient?.close() }
+        runCatching { activeControl?.close() }
         streamThread?.interrupt()
         writerThread?.interrupt()
         // Closing a LocalServerSocket does not reliably wake a thread parked
@@ -181,14 +256,23 @@ class VideoStream(private val socketName: String) {
                             continue
                         }
                         Log.i(TAG, "host connected")
+                        if (!sessionLock.tryLock()) {
+                            Log.w(TAG, "refusing adb connection: another session is already active")
+                            runCatching { socket.close() }
+                            continue
+                        }
                         client = socket
-                        runCatching { session(socket) }
-                            .onFailure {
-                                lastError = it.message
-                                Log.w(TAG, "session ended: ${it.message}")
-                            }
-                        runCatching { socket.close() }
-                        client = null
+                        try {
+                            runCatching { session(socket.inputStream, socket.outputStream) }
+                                .onFailure {
+                                    lastError = it.message
+                                    Log.w(TAG, "session ended: ${it.message}")
+                                }
+                        } finally {
+                            runCatching { socket.close() }
+                            client = null
+                            sessionLock.unlock()
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -217,9 +301,8 @@ class VideoStream(private val socketName: String) {
         )
     }
 
-    private fun session(socket: LocalSocket) {
-        val input = DataInputStream(socket.inputStream.buffered(256 * 1024))
-        val output = socket.outputStream
+    private fun session(socketInput: InputStream, output: OutputStream) {
+        val input = DataInputStream(socketInput.buffered(256 * 1024))
 
         val header = Protocol.readStreamHeader(input)
         Log.i(TAG, "stream ${header.width}x${header.height}@${header.framerate} ${header.mime}")
@@ -332,7 +415,7 @@ class VideoStream(private val socketName: String) {
             val writer = ackThread
             ackThread = null
             writer?.interrupt()
-            runCatching { socket.shutdownOutput() }
+            runCatching { output.close() }
             runCatching { writer?.join(1000) }
         }
     }

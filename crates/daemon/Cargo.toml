@@ -16,6 +16,7 @@ encoder.workspace = true
 transport.workspace = true
 protocol.workspace = true
 libc = "0.2"
+mdns-sd = "0.21"
 
 [[bin]]
 name = "moreland"

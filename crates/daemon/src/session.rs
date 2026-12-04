@@ -6,10 +6,12 @@ use anyhow::{bail, Context, Result};
 use capture::session::{BufferMode, Capture, CaptureConfig};
 use encoder::{Encoder, EncoderConfig};
 use std::io::Read;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use transport::{adb, stream_header, Sender};
+use transport::tls::{Fingerprint, Identity};
+use transport::{adb, direct, stream_header, Sender};
 
 use crate::inflight::InFlight;
 use crate::output::VirtualOutput;
@@ -32,6 +34,32 @@ const DEFAULT_MAX_IN_FLIGHT: usize = 3;
 /// (surface detached, app backgrounded) and stop gating on it. Frames are
 /// acked only when rendered, so without this the window would never reopen.
 const ACK_STALL: Duration = Duration::from_millis(250);
+
+/// A tablet reached over Wi-Fi without adb.
+#[derive(Debug, Clone)]
+pub struct Direct {
+    pub addr: SocketAddr,
+    pub fingerprint: Fingerprint,
+    pub name: String,
+}
+
+/// How to reach the tablet for a session.
+#[derive(Debug, Clone)]
+pub enum Target {
+    /// USB, through `adb forward`.
+    Adb(String),
+    /// Paired tablet over TLS.
+    Direct(Direct),
+}
+
+impl Target {
+    pub fn label(&self) -> &str {
+        match self {
+            Target::Adb(serial) => serial,
+            Target::Direct(d) => &d.name,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -107,9 +135,8 @@ impl Config {
     /// Kirin 659 (`hi6250`) decodes through an IMG MSVDX block that rejects
     /// `KEY_LOW_LATENCY` and is built for 1080p-class streams, so 1920x1200 at
     /// 90 fps backs up its input queue and latency climbs instead of falling.
-    fn tuned_for(&self, serial: &str) -> Config {
+    fn tuned_for(&self, platform: &str) -> Config {
         let mut tuned = self.clone();
-        let platform = adb::shell(serial, "getprop ro.board.platform").unwrap_or_default();
         if platform.trim() == "hi6250" {
             if !tuned.fps_explicit {
                 tuned.fps = 60;
@@ -157,21 +184,52 @@ pub fn app_installed(serial: &str) -> Result<bool> {
 ///
 /// Every resource here is RAII-scoped: the virtual output and the adb forward
 /// are removed when this function returns, however it returns.
-pub fn run(serial: &str, config: &Config, shutdown: &AtomicBool) -> Result<()> {
-    let config = config.tuned_for(serial);
-    if !app_installed(serial)? {
-        bail!(
-            "app not installed on the tablet.\n\
-             Build it with `cd android && ANDROID_HOME=/opt/android-sdk ./gradlew assembleRelease`,\n\
-             then `adb install -r android/app/build/outputs/apk/release/app-release.apk`."
-        );
+pub fn run(target: &Target, config: &Config, shutdown: &AtomicBool) -> Result<()> {
+    let label = target.label();
+    let serial = match target {
+        Target::Adb(serial) => Some(serial.as_str()),
+        Target::Direct(_) => None,
+    };
+    // A direct tablet is asked what adb would have been: its size and board.
+    let identity = match target {
+        Target::Direct(_) => Some(Identity::load_or_create(&Identity::default_dir()?)?),
+        Target::Adb(_) => None,
+    };
+    let mut control = match (target, &identity) {
+        (Target::Direct(d), Some(identity)) => Some(
+            direct::open_control(d.addr, identity, d.fingerprint)
+                .context("connecting to the tablet — is the Moreland app open on it?")?,
+        ),
+        _ => None,
+    };
+    let platform = match (serial, &control) {
+        (Some(serial), _) => adb::shell(serial, "getprop ro.board.platform").unwrap_or_default(),
+        (None, Some(control)) => control.info.board.clone(),
+        (None, None) => String::new(),
+    };
+    let config = config.tuned_for(&platform);
+    if let Some(serial) = serial {
+        if !app_installed(serial)? {
+            bail!(
+                "app not installed on the tablet.\n\
+                 Build it with `cd android && ANDROID_HOME=/opt/android-sdk ./gradlew assembleRelease`,\n\
+                 then `adb install -r android/app/build/outputs/apk/release/app-release.apk`."
+            );
+        }
     }
 
     // Match the tablet's own aspect ratio unless told otherwise, so the image
     // fills its screen instead of letterboxing. The orientation is read now,
     // not left for the device's report: building the output landscape for a
     // portrait tablet costs a full pipeline rebuild a few seconds in.
-    let current = adb::current_display_size(serial);
+    let current = match (serial, &control) {
+        (Some(serial), _) => adb::current_display_size(serial),
+        (None, Some(control)) => Some((
+            u32::from(control.info.width),
+            u32::from(control.info.height),
+        )),
+        (None, None) => None,
+    };
     let portrait = current.is_some_and(|(w, h)| h > w);
     let (width, height) = match config.resolution {
         Some((w, h)) => {
@@ -185,7 +243,7 @@ pub fn run(serial: &str, config: &Config, shutdown: &AtomicBool) -> Result<()> {
         None => {
             let panel = match current {
                 Some(size) => size,
-                None => adb::display_size(serial)?,
+                None => adb::display_size(serial.context("the tablet did not report its size")?)?,
             };
             let scaled = adb::stream_resolution(panel, config.max_width);
             tracing::info!(
@@ -224,45 +282,52 @@ pub fn run(serial: &str, config: &Config, shutdown: &AtomicBool) -> Result<()> {
         );
     }
 
-    // A fresh name per session. Abstract socket names are first-come on
-    // Android, so with a fixed one any app on the tablet could bind it while
-    // ours is force-stopped below and receive the desktop stream instead.
-    let socket = session_socket_name()?;
-    // Port 0: adb picks a free one, so two devices or daemons never collide.
-    let forward = adb::Forward::new(serial, 0, &format!("localabstract:{socket}"))?;
-    let port = forward.local_port()?;
+    // Everything from here to the probe below launches the app over adb. A
+    // direct tablet is already running it: it answered the control connection.
+    let forward = match serial {
+        Some(serial) => {
+            // A fresh name per session. Abstract socket names are first-come on
+            // Android, so with a fixed one any app on the tablet could bind it
+            // while ours is force-stopped below and receive the desktop stream.
+            let socket = session_socket_name()?;
+            // Port 0: adb picks a free one, so two devices or daemons never collide.
+            let forward = adb::Forward::new(serial, 0, &format!("localabstract:{socket}"))?;
 
-    // The abstract socket name is process-wide on Android, so a stale instance
-    // from a previous run would keep it bound and answer with a dead surface.
-    let _ = adb::shell(serial, &format!("am force-stop {APP_PACKAGE}"));
-    if !sleep_unless(Duration::from_millis(500), shutdown) {
-        return Ok(());
-    }
+            // The abstract socket name is process-wide on Android, so a stale
+            // instance from a previous run would keep it bound and answer with
+            // a dead surface.
+            let _ = adb::shell(serial, &format!("am force-stop {APP_PACKAGE}"));
+            if !sleep_unless(Duration::from_millis(500), shutdown) {
+                return Ok(());
+            }
 
-    // Wake the tablet first. A sleeping or locked device starts the activity
-    // without ever making it visible, so no surface is created and the session
-    // dies with "no valid surface available" — which looks like a crash but is
-    // just a dark screen. The manifest's showWhenLocked/turnScreenOn only help
-    // once the activity is actually being brought up.
-    let _ = adb::shell(serial, "input keyevent KEYCODE_WAKEUP");
-    let _ = adb::shell(serial, "wm dismiss-keyguard");
-    if !sleep_unless(Duration::from_millis(400), shutdown) {
-        return Ok(());
-    }
+            // Wake the tablet first. A sleeping or locked device starts the
+            // activity without ever making it visible, so no surface is created
+            // and the session dies with "no valid surface available" — which
+            // looks like a crash but is just a dark screen.
+            let _ = adb::shell(serial, "input keyevent KEYCODE_WAKEUP");
+            let _ = adb::shell(serial, "wm dismiss-keyguard");
+            if !sleep_unless(Duration::from_millis(400), shutdown) {
+                return Ok(());
+            }
 
-    adb::shell(
-        serial,
-        &format!(
-            "am start -n {APP_ACTIVITY} --es {} {socket} --ez {} {}",
-            protocol::SOCKET_EXTRA,
-            protocol::WIRELESS_EXTRA,
-            adb::is_wireless(serial),
-        ),
-    )
-    .context("launching the display app")?;
-    if !sleep_unless(Duration::from_millis(2500), shutdown) {
-        return Ok(());
-    }
+            adb::shell(
+                serial,
+                &format!(
+                    "am start -n {APP_ACTIVITY} --es {} {socket} --ez {} {}",
+                    protocol::SOCKET_EXTRA,
+                    protocol::WIRELESS_EXTRA,
+                    adb::is_wireless(serial),
+                ),
+            )
+            .context("launching the display app")?;
+            if !sleep_unless(Duration::from_millis(2500), shutdown) {
+                return Ok(());
+            }
+            Some(forward)
+        }
+        None => None,
+    };
 
     // Probe what this machine's encoder can actually import rather than
     // assuming; both the format and its modifiers are GPU-vendor specific.
@@ -323,12 +388,17 @@ pub fn run(serial: &str, config: &Config, shutdown: &AtomicBool) -> Result<()> {
     let (mut capture, mut encoder) = build_pipeline()?;
     let mut size = (capture.width, capture.height);
 
-    let sender = Sender::connect(
-        port,
-        &stream_header(capture.width, capture.height, config.fps)?,
-    )
-    .context("connecting to the app — is it in the foreground on the tablet?")?;
-    tracing::info!("streaming to {serial}");
+    let header = stream_header(capture.width, capture.height, config.fps)?;
+    let mut sender = match (&forward, target, &identity, control.take()) {
+        (Some(forward), _, _, _) => Sender::connect(forward.local_port()?, &header)
+            .context("connecting to the app — is it in the foreground on the tablet?")?,
+        (None, Target::Direct(d), Some(identity), Some(control)) => {
+            direct::open_video(d.addr, identity, d.fingerprint, control, &header)
+                .context("opening the video connection — is the app in the foreground?")?
+        }
+        _ => bail!("no way to reach the tablet"),
+    };
+    tracing::info!("streaming to {label}");
 
     // `alive` spans the whole session; `running` is per pipeline, so the
     // threads that belong to one encoder can stop while the ack reader (and
@@ -425,6 +495,8 @@ pub fn run(serial: &str, config: &Config, shutdown: &AtomicBool) -> Result<()> {
                                                 );
                                             }
                                         }
+                                        // Only read once, before the session starts.
+                                        protocol::DeviceMessage::Info(_) => {}
                                         protocol::DeviceMessage::KeyframeRequest => {
                                             keyframe_wanted.store(true, Ordering::Relaxed);
                                         }
@@ -467,7 +539,7 @@ pub fn run(serial: &str, config: &Config, shutdown: &AtomicBool) -> Result<()> {
     };
 
     struct SessionGuard<'a> {
-        serial: &'a str,
+        serial: Option<&'a str>,
         alive: Arc<AtomicBool>,
         ack_thread: Option<std::thread::JoinHandle<()>>,
     }
@@ -478,7 +550,9 @@ pub fn run(serial: &str, config: &Config, shutdown: &AtomicBool) -> Result<()> {
             if let Some(handle) = self.ack_thread.take() {
                 let _ = handle.join();
             }
-            let _ = adb::shell(self.serial, &format!("am force-stop {APP_PACKAGE}"));
+            if let Some(serial) = self.serial {
+                let _ = adb::shell(serial, &format!("am force-stop {APP_PACKAGE}"));
+            }
         }
     }
 

@@ -3,16 +3,22 @@
 //! Framed video transport to the device over `adb forward`.
 
 pub mod adb;
+pub mod direct;
+pub mod pairing;
 pub mod process;
+pub mod tls;
+pub mod trust;
 
 use anyhow::{bail, Context, Result};
 use protocol::{Codec, FrameHeader, StreamHeader};
-use std::io::{IoSlice, Write};
+use std::io::{IoSlice, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
 pub struct Sender {
-    stream: TcpStream,
+    stream: Box<dyn Write + Send>,
+    /// Where device acknowledgements are read from, until `ack_reader` takes it.
+    acks: Option<Box<dyn Read + Send>>,
     frames_sent: u64,
     bytes_sent: u64,
 }
@@ -31,8 +37,26 @@ impl Sender {
             .context("disabling Nagle on the transport socket")?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
+        // Acks flow device→host while frames flow host→device, so the two
+        // directions can be driven from separate threads without locking.
+        let acks = stream
+            .try_clone()
+            .context("cloning transport socket for acks")?;
+        acks.set_read_timeout(Some(Duration::from_millis(500)))?;
+        Self::over(stream, Box::new(acks), header)
+    }
+
+    /// Send frames on `writer` and read acknowledgements from `acks`, which
+    /// must time out rather than block forever (as `ack_reader`'s caller
+    /// expects to poll). Used when the two directions are separate sockets.
+    pub fn over(
+        writer: impl Write + Send + 'static,
+        acks: Box<dyn Read + Send>,
+        header: &StreamHeader,
+    ) -> Result<Self> {
         let mut sender = Self {
-            stream,
+            stream: Box::new(writer),
+            acks: Some(acks),
             frames_sent: 0,
             bytes_sent: 0,
         };
@@ -76,24 +100,16 @@ impl Sender {
         .encode();
 
         let mut slices = [IoSlice::new(&header), IoSlice::new(payload)];
-        write_all_vectored(&mut self.stream, &mut slices).context("sending frame")?;
+        write_all_vectored(&mut *self.stream, &mut slices).context("sending frame")?;
 
         self.frames_sent += 1;
         self.bytes_sent += (header.len() + payload.len()) as u64;
         Ok(())
     }
 
-    /// A second handle on the same socket for reading device acknowledgements.
-    ///
-    /// Acks flow device→host while frames flow host→device, so the two
-    /// directions can be driven from separate threads without locking.
-    pub fn ack_reader(&self) -> Result<TcpStream> {
-        let stream = self
-            .stream
-            .try_clone()
-            .context("cloning transport socket for acks")?;
-        stream.set_read_timeout(Some(Duration::from_millis(500)))?;
-        Ok(stream)
+    /// The source of device acknowledgements. Can be taken once.
+    pub fn ack_reader(&mut self) -> Result<Box<dyn Read + Send>> {
+        self.acks.take().context("the ack reader was already taken")
     }
 
     pub fn frames_sent(&self) -> u64 {
@@ -106,7 +122,10 @@ impl Sender {
 }
 
 /// `Write::write_all_vectored` is still unstable, so advance the slices by hand.
-fn write_all_vectored(writer: &mut impl Write, slices: &mut [IoSlice<'_>]) -> std::io::Result<()> {
+fn write_all_vectored(
+    writer: &mut (impl Write + ?Sized),
+    slices: &mut [IoSlice<'_>],
+) -> std::io::Result<()> {
     let mut slices = slices;
     while !slices.is_empty() {
         let written = match writer.write_vectored(slices) {
