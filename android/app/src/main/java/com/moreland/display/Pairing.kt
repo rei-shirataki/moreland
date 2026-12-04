@@ -61,11 +61,14 @@ object Pairing {
 class PairedHosts(context: Context) {
     private val prefs = context.getSharedPreferences("paired_hosts", Context.MODE_PRIVATE)
 
+    @Synchronized
     fun contains(fingerprint: ByteArray): Boolean =
         DeviceIdentity.hex(fingerprint) in prefs.getStringSet(KEY, emptySet())!!
 
+    @Synchronized
     fun isEmpty(): Boolean = prefs.getStringSet(KEY, emptySet())!!.isEmpty()
 
+    @Synchronized
     fun add(fingerprint: ByteArray) {
         val all = prefs.getStringSet(KEY, emptySet())!!.toMutableSet()
         all.add(DeviceIdentity.hex(fingerprint))

@@ -12,6 +12,7 @@ import java.io.IOException
 import java.net.ServerSocket
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
+import java.util.concurrent.Semaphore
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLServerSocket
@@ -33,11 +34,14 @@ class DirectServer(
     private companion object {
         const val TAG = "Moreland"
         const val HANDSHAKE_TIMEOUT_MS = 10_000
+        const val MAX_CONCURRENT_CONNECTIONS = 4
     }
 
     private val appContext = context.applicationContext
     private val hosts = PairedHosts(appContext)
     private val nsd = appContext.getSystemService(Context.NSD_SERVICE) as NsdManager
+    private val connectionSlots = Semaphore(MAX_CONCURRENT_CONNECTIONS)
+    private val pairLock = Any()
 
     @Volatile private var running = false
     @Volatile private var server: ServerSocket? = null
@@ -106,13 +110,24 @@ class DirectServer(
                 val listener = sslContext().serverSocketFactory
                     .createServerSocket(Protocol.DIRECT_PORT) as SSLServerSocket
                 listener.needClientAuth = true
-                listener.enabledProtocols = arrayOf("TLSv1.3", "TLSv1.2")
+                listener.enabledProtocols = arrayOf("TLSv1.3")
                 listener.reuseAddress = true
                 server = listener
                 Log.i(TAG, "direct: listening on ${Protocol.DIRECT_PORT}")
                 while (running) {
                     val socket = listener.accept() as SSLSocket
-                    Thread({ handle(socket) }, "moreland-direct-conn").start()
+                    if (!connectionSlots.tryAcquire()) {
+                        Log.w(TAG, "direct: too many concurrent connections; rejecting")
+                        runCatching { socket.close() }
+                        continue
+                    }
+                    Thread({
+                        try {
+                            handle(socket)
+                        } finally {
+                            connectionSlots.release()
+                        }
+                    }, "moreland-direct-conn").start()
                 }
             } catch (e: Exception) {
                 if (!running) return
@@ -138,13 +153,13 @@ class DirectServer(
                 !paired -> Log.w(TAG, "direct: refusing an unpaired host")
                 role == Protocol.ROLE_CONTROL -> {
                     socket.soTimeout = 0
-                    stream.attachControl(socket)
+                    stream.attachControl(socket, host)
                     keepOpen = true
                 }
                 role == Protocol.ROLE_VIDEO -> {
                     socket.soTimeout = 0
                     // Blocks for the whole session; the socket is closed when it ends.
-                    stream.runDirect(socket)
+                    stream.runDirect(socket, host)
                 }
                 else -> Log.w(TAG, "direct: unknown role $role")
             }
@@ -156,22 +171,25 @@ class DirectServer(
     }
 
     private fun pair(socket: SSLSocket, host: ByteArray) {
-        val code = pairingCode ?: throw IOException("not pairing")
-        val device = DeviceIdentity.fingerprint()
         val received = ByteArray(Pairing.PROOF_LEN)
         DataInputStream(socket.inputStream).readFully(received)
 
-        // One attempt per code: a wrong guess burns it.
-        if (!Pairing.verify(code, Pairing.HOST_LABEL, host, device, received)) {
-            Log.w(TAG, "direct: wrong pairing code; issuing a new one")
-            startPairing()
-            return
+        synchronized(pairLock) {
+            val code = pairingCode ?: throw IOException("not pairing")
+            val device = DeviceIdentity.fingerprint()
+
+            // One attempt per code: a wrong guess burns it.
+            if (!Pairing.verify(code, Pairing.HOST_LABEL, host, device, received)) {
+                Log.w(TAG, "direct: wrong pairing code; issuing a new one")
+                startPairing()
+                return
+            }
+            hosts.add(host)
+            socket.outputStream.write(Pairing.proof(code, Pairing.DEVICE_LABEL, host, device))
+            socket.outputStream.flush()
+            Log.i(TAG, "direct: paired with a new host")
+            stopPairing()
         }
-        hosts.add(host)
-        socket.outputStream.write(Pairing.proof(code, Pairing.DEVICE_LABEL, host, device))
-        socket.outputStream.flush()
-        Log.i(TAG, "direct: paired with a new host")
-        stopPairing()
     }
 
     /** (Re)publish this tablet over mDNS, with or without the pairing flag. */

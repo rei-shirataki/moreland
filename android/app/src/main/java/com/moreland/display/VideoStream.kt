@@ -17,8 +17,10 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.Socket
+import java.security.MessageDigest
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 
 /**
  * Accepts one host connection at a time on an abstract Unix socket, decodes the
@@ -53,8 +55,12 @@ class VideoStream(private val socketName: String) {
     @Volatile private var codec: MediaCodec? = null
     @Volatile private var serverSocket: LocalServerSocket? = null
     @Volatile private var client: Closeable? = null
-    /** Direct (Wi-Fi) control connection, opened by the host before its video one. */
+    /** Direct (Wi-Fi) control connection and its authenticated host fingerprint. */
+    private val controlLock = Any()
     @Volatile private var control: Socket? = null
+    @Volatile private var controlHost: ByteArray? = null
+    /** Ensures USB and direct Wi-Fi cannot drive the decoder concurrently. */
+    private val sessionLock = ReentrantLock()
     /** Size to report in the device info; set by the activity. */
     @Volatile var sizeProvider: () -> Pair<Int, Int> = { 1920 to 1200 }
     @Volatile private var thread: Thread? = null
@@ -147,27 +153,47 @@ class VideoStream(private val socketName: String) {
     }.getOrDefault(AndroidBuild.BOARD)
 
     /** Take the host's control connection and tell it about this tablet. */
-    fun attachControl(socket: Socket) {
+    fun attachControl(socket: Socket, host: ByteArray) {
         val (width, height) = displaySize ?: sizeProvider()
         socket.getOutputStream().apply {
             write(Protocol.encodeInfo(width, height, boardPlatform()))
             flush()
         }
-        val previous = control
-        control = socket
+        val previous = synchronized(controlLock) {
+            val prev = control
+            control = socket
+            controlHost = host.copyOf()
+            prev
+        }
         runCatching { previous?.close() }
     }
 
     /** Serve one direct session: frames in on [video], acks and touches out on the control socket. */
-    fun runDirect(video: Socket) {
-        val control = this.control ?: throw IOException("no control connection")
+    fun runDirect(video: Socket, host: ByteArray) {
+        val activeControl = synchronized(controlLock) {
+            val current = control ?: throw IOException("no control connection")
+            val expectedHost = controlHost
+            if (expectedHost == null || !MessageDigest.isEqual(expectedHost, host)) {
+                throw IOException("video connection host does not match control connection")
+            }
+            current
+        }
+        if (!sessionLock.tryLock()) {
+            throw IOException("another session is already active")
+        }
         client = video
         try {
-            session(video.getInputStream(), control.getOutputStream())
+            session(video.getInputStream(), activeControl.getOutputStream())
         } finally {
             client = null
-            runCatching { control.close() }
-            if (this.control === control) this.control = null
+            runCatching { activeControl.close() }
+            synchronized(controlLock) {
+                if (this.control === activeControl) {
+                    this.control = null
+                    this.controlHost = null
+                }
+            }
+            sessionLock.unlock()
         }
     }
 
@@ -191,11 +217,18 @@ class VideoStream(private val socketName: String) {
         running = false
         val server = serverSocket
         val activeClient = client
+        val activeControl = synchronized(controlLock) {
+            val prev = control
+            control = null
+            controlHost = null
+            prev
+        }
         val streamThread = thread
         val writerThread = ackThread
         thread = null
         ackThread = null
         runCatching { activeClient?.close() }
+        runCatching { activeControl?.close() }
         streamThread?.interrupt()
         writerThread?.interrupt()
         // Closing a LocalServerSocket does not reliably wake a thread parked
@@ -223,14 +256,23 @@ class VideoStream(private val socketName: String) {
                             continue
                         }
                         Log.i(TAG, "host connected")
+                        if (!sessionLock.tryLock()) {
+                            Log.w(TAG, "refusing adb connection: another session is already active")
+                            runCatching { socket.close() }
+                            continue
+                        }
                         client = socket
-                        runCatching { session(socket.inputStream, socket.outputStream) }
-                            .onFailure {
-                                lastError = it.message
-                                Log.w(TAG, "session ended: ${it.message}")
-                            }
-                        runCatching { socket.close() }
-                        client = null
+                        try {
+                            runCatching { session(socket.inputStream, socket.outputStream) }
+                                .onFailure {
+                                    lastError = it.message
+                                    Log.w(TAG, "session ended: ${it.message}")
+                                }
+                        } finally {
+                            runCatching { socket.close() }
+                            client = null
+                            sessionLock.unlock()
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -373,7 +415,7 @@ class VideoStream(private val socketName: String) {
             val writer = ackThread
             ackThread = null
             writer?.interrupt()
-            runCatching { socket.shutdownOutput() }
+            runCatching { output.close() }
             runCatching { writer?.join(1000) }
         }
     }

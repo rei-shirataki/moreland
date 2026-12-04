@@ -17,6 +17,9 @@ use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const INFO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound on the initial `DeviceInfo` message so a malformed peer cannot
+/// grow `pending` without limit.
+const MAX_INFO_BYTES: usize = 1024;
 
 /// An open control connection and the first thing the tablet said on it.
 pub struct Control {
@@ -37,10 +40,15 @@ pub fn open_control(addr: SocketAddr, identity: &Identity, device: Fingerprint) 
     let mut pending = Vec::new();
     let info = loop {
         let mut byte = [0u8; 1];
-        stream
-            .read_exact(&mut byte)
-            .context("waiting for the tablet's device info")?;
+        match stream.read_exact(&mut byte) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).context("waiting for the tablet's device info"),
+        }
         pending.push(byte[0]);
+        if pending.len() > MAX_INFO_BYTES {
+            bail!("device info message exceeded {MAX_INFO_BYTES} bytes");
+        }
         match protocol::parse_device_message(&pending)? {
             Some((DeviceMessage::Info(info), _)) => break info,
             Some(_) => bail!("the tablet sent something other than its device info first"),
