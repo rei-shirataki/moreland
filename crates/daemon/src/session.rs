@@ -84,6 +84,8 @@ pub struct Config {
     pub position_y: i32,
     /// Display scaling factor of the virtual output (UI size multiplier).
     pub scale: f64,
+    /// Output rotation, 0-7 as in Hyprland (1 = 90 degrees clockwise).
+    pub transform: i32,
     pub output_name: String,
     /// Composite the mouse cursor into the streamed frames.
     pub paint_cursor: bool,
@@ -120,6 +122,7 @@ impl Default for Config {
             position_x: 1920,
             position_y: 0,
             scale: 1.25,
+            transform: 0,
             output_name: capture::VIRTUAL_OUTPUT_NAME.to_string(),
             paint_cursor: false,
             touch: true,
@@ -129,6 +132,19 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Geometry the daemon asks the compositor for, and what `--print-rule`
+    /// renders. Keeping both behind one method prevents them from drifting.
+    pub fn layout(&self, mode: (u32, u32)) -> crate::display::Layout {
+        crate::display::Layout {
+            name: self.output_name.clone(),
+            mode,
+            refresh: self.fps,
+            position: (self.position_x, self.position_y),
+            scale: self.scale,
+            transform: self.transform,
+        }
+    }
+
     /// Apply per-device defaults for hardware known to need them.
     ///
     /// The 90 fps default was measured on a Qualcomm tablet. HiSilicon
@@ -257,22 +273,19 @@ pub fn run(target: &Target, config: &Config, shutdown: &AtomicBool) -> Result<()
         }
     };
 
-    let output = VirtualOutput::create(
-        &config.output_name,
-        width,
-        height,
-        config.fps,
-        config.position_x,
-        config.position_y,
-        config.scale,
-    )?;
+    let layout = config.layout((width, height));
+    let output = VirtualOutput::create(&layout)?;
     if output.applied_mode() {
+        let (logical_width, logical_height) = layout.logical_size();
         tracing::info!(
-            "virtual output {} at {}x{}@{}",
+            "virtual output {} at {}x{}@{} (logical {}x{}, transform {})",
             output.name(),
             width,
             height,
-            config.fps
+            config.fps,
+            logical_width,
+            logical_height,
+            layout.transform
         );
     } else {
         tracing::info!(
@@ -406,6 +419,7 @@ pub fn run(target: &Target, config: &Config, shutdown: &AtomicBool) -> Result<()
     let alive = Arc::new(AtomicBool::new(true));
     let in_flight: Arc<Mutex<InFlight>> = Arc::new(Mutex::new(InFlight::default()));
     let round_trips: Arc<Mutex<RoundTrips>> = Arc::new(Mutex::new(RoundTrips::default()));
+    let trace = Arc::new(Trace::new(config.stats));
     let last_ack: Arc<Mutex<Instant>> = Arc::new(Mutex::new(Instant::now()));
     // The device's latest reported display size, until the loop acts on it.
     let reported: Arc<Mutex<Option<(u16, u16)>>> = Arc::new(Mutex::new(None));
@@ -447,6 +461,7 @@ pub fn run(target: &Target, config: &Config, shutdown: &AtomicBool) -> Result<()
         let mut reader = sender.ack_reader()?;
         let in_flight = Arc::clone(&in_flight);
         let round_trips = Arc::clone(&round_trips);
+        let trace = Arc::clone(&trace);
         let alive = Arc::clone(&alive);
         let reported = Arc::clone(&reported);
         let resize_pending = Arc::clone(&resize_pending);
@@ -499,6 +514,9 @@ pub fn run(target: &Target, config: &Config, shutdown: &AtomicBool) -> Result<()
                                         protocol::DeviceMessage::Info(_) => {}
                                         protocol::DeviceMessage::KeyframeRequest => {
                                             keyframe_wanted.store(true, Ordering::Relaxed);
+                                        }
+                                        protocol::DeviceMessage::Timing(timing) => {
+                                            trace.tablet(timing);
                                         }
                                         protocol::DeviceMessage::Touch(event) => {
                                             if let Some(injector) = touch_in.as_mut() {
@@ -603,15 +621,18 @@ pub fn run(target: &Target, config: &Config, shutdown: &AtomicBool) -> Result<()
             let running = Arc::clone(&running);
             let alive = Arc::clone(&alive);
             let in_flight = Arc::clone(&in_flight);
+            let trace = Arc::clone(&trace);
             std::thread::spawn(move || -> (Sender, Result<()>) {
                 while running.load(Ordering::Relaxed) && alive.load(Ordering::Relaxed) {
                     match encoder.pull_packet(Duration::from_millis(100)) {
                         Ok(Some(p)) => {
+                            let key = trace.encoded(p.pts_ns / 1000);
                             in_flight.lock().unwrap().push(p.pts_ns, Instant::now());
                             if let Err(e) = sender.send_frame(&p.data, p.pts_ns, p.keyframe) {
                                 running.store(false, Ordering::Relaxed);
                                 return (sender, Err(e));
                             }
+                            trace.sent(key);
                         }
                         Ok(None) => continue,
                         Err(e) => {
@@ -653,6 +674,7 @@ pub fn run(target: &Target, config: &Config, shutdown: &AtomicBool) -> Result<()
                     }
                     continue;
                 };
+                let captured = Instant::now();
                 let slot = index;
                 index += 1;
 
@@ -679,7 +701,9 @@ pub fn run(target: &Target, config: &Config, shutdown: &AtomicBool) -> Result<()
                     tracing::info!("device rebuilt its decoder; forcing a keyframe");
                     encoder.request_keyframe();
                 }
-                encoder.push_frame(dmabuf, slot * frame_duration_ns)?;
+                let pts_ns = slot * frame_duration_ns;
+                trace.pushed(pts_ns / 1000, captured);
+                encoder.push_frame(dmabuf, pts_ns)?;
             }
             Ok(Exit::Stopped)
         })();
@@ -730,6 +754,7 @@ pub fn run(target: &Target, config: &Config, shutdown: &AtomicBool) -> Result<()
         }
         size = (capture.width, capture.height);
         in_flight.lock().unwrap().clear();
+        trace.reset_encoder_shift();
         if let Err(e) = stream_header(capture.width, capture.height, config.fps)
             .and_then(|h| sender.as_mut().unwrap().send_header(&h))
         {
@@ -747,6 +772,7 @@ pub fn run(target: &Target, config: &Config, shutdown: &AtomicBool) -> Result<()
             dropped,
             config.max_in_flight,
             sender.as_ref().map_or(0, Sender::bytes_sent),
+            &trace,
         );
     }
 
@@ -779,7 +805,196 @@ impl RoundTrips {
     }
 }
 
-fn report(trips: &RoundTrips, frames: u64, dropped: u64, max_in_flight: usize, bytes: u64) {
+/// The base GStreamer's video encoders add to every timestamp leaving them
+/// (1000 hours, so a negative DTS cannot occur), in microseconds.
+const ENCODER_PTS_BASE_US: u64 = 3_600_000_000_000;
+
+/// Rounding slack when matching a packet to its frame: both sides are
+/// truncated to microseconds.
+const MATCH_SLACK_US: u64 = 1_000;
+
+/// Packets to wait for before giving up on learning the encoder's shift.
+const LEARN_LIMIT: usize = 30;
+
+/// What is known about how the encoder shifted timestamps.
+enum Shift {
+    /// Packets seen so far, with when they arrived.
+    Learning(Vec<(u64, Instant)>),
+    /// packet timestamp + shift = frame timestamp.
+    Known(i64),
+    /// No single shift fitted; encode times are not reported.
+    Unknown,
+}
+
+/// Timestamps of one frame on the host.
+#[derive(Clone, Copy)]
+struct FrameTrace {
+    captured: Instant,
+    pushed: Instant,
+    encoded: Option<Instant>,
+    sent: Option<Instant>,
+}
+
+/// Per-frame timing, recorded only when `--stats` asks for it so a normal
+/// session pays nothing.
+struct Trace {
+    enabled: bool,
+    /// Keyed by presentation timestamp in microseconds, as pushed into the
+    /// encoder.
+    frames: Mutex<std::collections::HashMap<u64, FrameTrace>>,
+    shift: Mutex<Shift>,
+    tablet: Mutex<Vec<protocol::Timing>>,
+}
+
+impl Trace {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            frames: Mutex::new(std::collections::HashMap::new()),
+            shift: Mutex::new(Shift::Learning(Vec::new())),
+            tablet: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn reset_encoder_shift(&self) {
+        if self.enabled {
+            *self.shift.lock().unwrap() = Shift::Learning(Vec::new());
+        }
+    }
+
+    fn pushed(&self, pts_us: u64, captured: Instant) {
+        if self.enabled {
+            let mut frames = self.frames.lock().unwrap();
+            if frames.len() >= ROUND_TRIP_WINDOW {
+                frames.clear();
+            }
+            frames.insert(
+                pts_us,
+                FrameTrace {
+                    captured,
+                    pushed: Instant::now(),
+                    encoded: None,
+                    sent: None,
+                },
+            );
+        }
+    }
+
+    /// Note that the encoder produced a packet and return the key of the frame
+    /// it belongs to.
+    ///
+    /// The encoder re-stamps its output: on top of the fixed base, timestamps
+    /// can come out shifted by a constant (the timestamp of the first frame
+    /// that reached it). Learn that shift from the first packets and then
+    /// match exactly.
+    fn encoded(&self, pts_us: u64) -> Option<u64> {
+        if !self.enabled {
+            return None;
+        }
+        let now = Instant::now();
+        let packet = pts_us.saturating_sub(ENCODER_PTS_BASE_US);
+        let mut frames = self.frames.lock().unwrap();
+        let mut state = self.shift.lock().unwrap();
+        let shift = match std::mem::replace(&mut *state, Shift::Unknown) {
+            Shift::Known(shift) => {
+                *state = Shift::Known(shift);
+                shift
+            }
+            Shift::Unknown => return None,
+            Shift::Learning(mut seen) => {
+                seen.push((packet, now));
+                let mut keys: Vec<u64> = frames
+                    .iter()
+                    .filter(|(_, f)| f.encoded.is_none())
+                    .map(|(k, _)| *k)
+                    .collect();
+                keys.sort_unstable();
+                let packets: Vec<u64> = seen.iter().map(|(p, _)| *p).collect();
+                let Some(shift) = learn_shift(&keys, &packets) else {
+                    if seen.len() < LEARN_LIMIT {
+                        *state = Shift::Learning(seen);
+                    }
+                    return None;
+                };
+                *state = Shift::Known(shift);
+                let mut last = None;
+                for (packet, at) in seen {
+                    last = match_frame(&mut frames, packet, shift, at);
+                }
+                return last;
+            }
+        };
+        match_frame(&mut frames, packet, shift, now)
+    }
+
+    fn sent(&self, key: Option<u64>) {
+        if let Some(key) = key.filter(|_| self.enabled) {
+            if let Some(frame) = self.frames.lock().unwrap().get_mut(&key) {
+                frame.sent = Some(Instant::now());
+            }
+        }
+    }
+
+    fn tablet(&self, timing: protocol::Timing) {
+        if self.enabled {
+            let mut tablet = self.tablet.lock().unwrap();
+            if tablet.len() < ROUND_TRIP_WINDOW {
+                tablet.push(timing);
+            }
+        }
+    }
+}
+
+/// The one shift that maps every packet so far onto a pushed frame, once the
+/// packets pin it down.
+///
+/// No shift at all is preferred when it fits, which is what an encoder that
+/// keeps timestamps gives.
+fn learn_shift(keys: &[u64], packets: &[u64]) -> Option<i64> {
+    if packets.len() < 2 {
+        return None;
+    }
+    let near = |at: i64| {
+        let i = keys.partition_point(|&k| (k as i64) < at - MATCH_SLACK_US as i64);
+        keys.get(i)
+            .is_some_and(|&k| (k as i64).abs_diff(at) <= MATCH_SLACK_US)
+    };
+    let fits = |shift: i64| packets.iter().all(|&p| near(p as i64 + shift));
+    if fits(0) {
+        return Some(0);
+    }
+    let first = packets[0] as i64;
+    let mut candidates = keys.iter().map(|&k| k as i64 - first).filter(|&s| fits(s));
+    let shift = candidates.next()?;
+    candidates.next().is_none().then_some(shift)
+}
+
+/// Mark the not yet matched frame at `packet + shift` as encoded at `at`.
+fn match_frame(
+    frames: &mut std::collections::HashMap<u64, FrameTrace>,
+    packet: u64,
+    shift: i64,
+    at: Instant,
+) -> Option<u64> {
+    let target = packet as i64 + shift;
+    let key = frames
+        .iter()
+        .filter(|(_, f)| f.encoded.is_none())
+        .map(|(k, _)| *k)
+        .filter(|k| (*k as i64).abs_diff(target) <= MATCH_SLACK_US)
+        .min_by_key(|k| (*k as i64).abs_diff(target))?;
+    frames.get_mut(&key)?.encoded = Some(at);
+    Some(key)
+}
+
+fn report(
+    trips: &RoundTrips,
+    frames: u64,
+    dropped: u64,
+    max_in_flight: usize,
+    bytes: u64,
+    trace: &Trace,
+) {
     println!("\n  frames captured   {frames}");
     println!("  frames dropped    {dropped}  (kept under {max_in_flight} in flight)");
     println!("  bytes sent        {:.1} MB", bytes as f64 / 1e6);
@@ -788,23 +1003,89 @@ fn report(trips: &RoundTrips, frames: u64, dropped: u64, max_in_flight: usize, b
         println!("\n  no acknowledgements — check `adb logcat -s Moreland`");
         return;
     }
-    let total = trips.total;
-    let mut trips = trips.samples.clone();
-    trips.sort_unstable();
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-    let scope = if trips.len() as u64 == total {
-        String::new()
-    } else {
-        format!(" (last {} acks)", trips.len())
-    };
-    println!("\n  round trip{scope}: host send -> device render -> host ack");
-    println!("    min       {:>8.2} ms", ms(trips[0]));
-    println!("    median    {:>8.2} ms", ms(trips[trips.len() / 2]));
-    println!(
-        "    p95       {:>8.2} ms",
-        ms(trips[trips.len() * 95 / 100])
+    let mut round: Vec<f64> = trips.samples.iter().map(|d| ms(*d)).collect();
+
+    println!("\n  where the time goes                   median      p95      max");
+    row(
+        "host: capture -> encoder in",
+        &mut stage(trace, |f| Some((f.pushed - f.captured).as_secs_f64())),
     );
-    println!("    max       {:>8.2} ms", ms(trips[trips.len() - 1]));
+    row(
+        "host: encode",
+        &mut stage(trace, |f| f.encoded.map(|e| (e - f.pushed).as_secs_f64())),
+    );
+    row(
+        "host: socket write",
+        &mut stage(trace, |f| match (f.encoded, f.sent) {
+            (Some(e), Some(s)) => Some((s - e).as_secs_f64()),
+            _ => None,
+        }),
+    );
+    row("round trip: send -> tablet -> ack", &mut round);
+
+    let tablet = trace.tablet.lock().unwrap();
+    if tablet.is_empty() {
+        println!("\n  (no tablet timings: is the app up to date?)");
+        return;
+    }
+    let col = |f: fn(&protocol::Timing) -> u32| -> Vec<f64> {
+        tablet.iter().map(|t| f64::from(f(t)) / 1000.0).collect()
+    };
+    println!("\n  on the tablet");
+    row("wait for a decoder input buffer", &mut col(|t| t.queue_wait_us));
+    row("decode", &mut col(|t| t.decode_us));
+    row(
+        "wait for the screen refresh",
+        &mut col(|t| t.display_wait_us),
+    );
+
+    // The interval between frames reaching the glass is the stutter measure.
+    let mut intervals: Vec<f64> = tablet
+        .iter()
+        .filter(|t| t.render_interval_us > 0)
+        .map(|t| f64::from(t.render_interval_us) / 1000.0)
+        .collect();
+    if intervals.len() > 10 {
+        let mut sorted = intervals.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let typical = sorted[sorted.len() / 2];
+        let late = intervals.iter().filter(|v| **v > typical * 1.5).count();
+        let early = intervals.iter().filter(|v| **v < typical * 0.5).count();
+        println!("\n  frames reaching the screen, spacing");
+        row("interval between frames", &mut intervals);
+        println!(
+            "    typical {typical:.1} ms; {late} late (>1.5x), {early} bunched (<0.5x) of {} \
+             ({:.1}% uneven)",
+            sorted.len(),
+            100.0 * (late + early) as f64 / sorted.len() as f64
+        );
+    }
+}
+
+/// One stage's durations across all fully traced frames, in milliseconds.
+fn stage(trace: &Trace, pick: impl Fn(&FrameTrace) -> Option<f64>) -> Vec<f64> {
+    trace
+        .frames
+        .lock()
+        .unwrap()
+        .values()
+        .filter_map(|f| pick(f).map(|secs| secs * 1000.0))
+        .collect()
+}
+
+fn row(label: &str, values: &mut [f64]) {
+    if values.is_empty() {
+        println!("    {label:<34}  (no data)");
+        return;
+    }
+    values.sort_by(|a, b| a.total_cmp(b));
+    println!(
+        "    {label:<34} {:>6.2} ms {:>6.2} ms {:>6.2} ms",
+        values[values.len() / 2],
+        values[values.len() * 95 / 100],
+        values[values.len() - 1]
+    );
 }
 
 /// Sleep up to `duration`, returning `false` early if `shutdown` is raised.
@@ -896,6 +1177,38 @@ mod tests {
     fn wanted_size_noop_when_dimensions_match() {
         let res = compute_wanted_size(true, Some((1920, 1200)), None, 1920, (1920, 1200));
         assert_eq!(res, None);
+    }
+
+    const PUSHED: [u64; 6] = [33_105, 50_247, 66_881, 488_384, 497_436, 507_447];
+
+    #[test]
+    fn learns_the_shift_two_packets_pin_down() {
+        assert_eq!(learn_shift(&PUSHED, &[0, 421_503]), Some(66_881));
+    }
+
+    #[test]
+    fn one_packet_is_not_enough() {
+        assert_eq!(learn_shift(&PUSHED, &[0]), None);
+    }
+
+    #[test]
+    fn an_encoder_that_keeps_timestamps_needs_no_shift() {
+        assert_eq!(learn_shift(&[0, 8_333, 16_667], &[0, 8_333]), Some(0));
+    }
+
+    #[test]
+    fn packets_are_matched_to_their_own_frames() {
+        let trace = Trace::new(true);
+        let now = Instant::now();
+        for key in PUSHED {
+            trace.pushed(key, now);
+        }
+        assert_eq!(trace.encoded(ENCODER_PTS_BASE_US), None);
+        assert_eq!(trace.encoded(ENCODER_PTS_BASE_US + 421_503), Some(488_384));
+        assert_eq!(trace.encoded(ENCODER_PTS_BASE_US + 430_555), Some(497_436));
+        let frames = trace.frames.lock().unwrap();
+        assert!(frames[&66_881].encoded.is_some());
+        assert!(frames[&33_105].encoded.is_none());
     }
 
     #[test]

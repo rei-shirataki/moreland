@@ -15,6 +15,7 @@
 //!
 //! See `docs/COMPATIBILITY.md` for what each compositor needs.
 
+use crate::display::{lua_string, Layout};
 use anyhow::{bail, Context, Result};
 use std::process::Command;
 use transport::process::run_with_timeout;
@@ -232,25 +233,6 @@ fn hyprland_monitor_state() -> Result<Vec<MonitorState>> {
     Ok(states)
 }
 
-fn lua_string(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len() + 2);
-    escaped.push('"');
-
-    for ch in value.chars() {
-        match ch {
-            '\\' => escaped.push_str("\\\\"),
-            '"' => escaped.push_str("\\\""),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            _ => escaped.push(ch),
-        }
-    }
-
-    escaped.push('"');
-    escaped
-}
-
 /// Which config parser the running Hyprland uses; `hyprctl` speaks a
 /// different dialect to each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -353,34 +335,31 @@ pub struct VirtualOutput {
     borrowed: Option<MonitorState>,
     /// Dialect for that restore; only meaningful on Hyprland.
     parser: HyprParser,
-    /// Refresh rate and position the mode was applied with, kept so a resize
-    /// reissues the same rule with only the size changed.
+    /// Refresh rate, position, scale and transform the mode was applied with,
+    /// kept so a resize reissues the same rule with only the size changed.
     refresh: u32,
     position: (i32, i32),
-    /// Display scaling factor applied to the output, kept for resizes.
     scale: f64,
+    transform: i32,
 }
 
 impl VirtualOutput {
-    pub fn create(
-        name: &str,
-        width: u32,
-        height: u32,
-        refresh: u32,
-        x: i32,
-        y: i32,
-        scale: f64,
-    ) -> Result<Self> {
+    pub fn create(layout: &Layout) -> Result<Self> {
+        let name = layout.name.as_str();
+        let (width, height) = layout.mode;
+        let refresh = layout.refresh;
+        let position = layout.position;
+        let scale = layout.scale;
+        let transform = layout.transform;
         let compositor = Compositor::detect();
         match compositor {
             // labwc cannot create an output at runtime — wlroots only builds
             // headless outputs at backend init, from `WLR_HEADLESS_OUTPUTS`.
             // So the session attaches to an output that already exists and
             // leaves it alone afterwards, rather than owning its lifetime.
-            // Nothing here sizes or positions it either: `wlr-randr` could,
-            // but the mode is the tablet's and the user chose this output
-            // deliberately, so silently reshaping their session is worse than
-            // leaving it as configured.
+            // Mode and position are left as configured, while rotation is
+            // always applied (including 0 as `normal`) so an earlier rotated
+            // run does not stick across sessions.
             Compositor::Labwc => {
                 if !labwc_output_exists(name) {
                     bail!(
@@ -392,14 +371,19 @@ impl VirtualOutput {
                          See docs/COMPATIBILITY.md."
                     );
                 }
+                if let Some(args) = layout.wlr_randr_args() {
+                    run("wlr-randr", &args)
+                        .with_context(|| format!("setting transform on labwc output {name}"))?;
+                }
                 Ok(Self {
                     compositor,
                     name: name.to_string(),
                     borrowed: None,
                     parser: HyprParser::Legacy,
                     refresh,
-                    position: (x, y),
+                    position,
                     scale,
+                    transform,
                 })
             }
             Compositor::Hyprland => {
@@ -437,38 +421,40 @@ impl VirtualOutput {
                     borrowed,
                     parser: HyprParser::Legacy,
                     refresh,
-                    position: (x, y),
+                    position,
                     scale,
+                    transform,
                 };
 
-                let spec = format!("{name},{width}x{height}@{refresh},{x}x{y},{scale}");
+                let spec = layout.hyprland_rule();
                 let reply = run("hyprctl", &["keyword", "monitor", &spec])
                     .with_context(|| format!("configuring output as {spec}"))?;
 
-                // Hyprland's Lua config parser (0.56+) refuses `keyword`
-                // outright — and refuses it on stdout with a zero exit
-                // status, so `run` reports success and the output silently
-                // keeps the compositor's defaults. Re-issue the same rule
-                // through `eval`, which that parser does accept. Hyprland 0.57
-                // words the refusal as a bare "unknown request" instead.
-                let parser =
-                    if reply.contains("non-legacy parsers") || reply.contains("unknown request") {
-                        let lua = format!(
-                            "hl.monitor({{ output = {}, \
-                         mode = \"{width}x{height}@{refresh}\", \
-                         position = \"{x}x{y}\", scale = {scale} }})",
-                            lua_string(name)
-                        );
-                        run("hyprctl", &["eval", &lua])
-                            .with_context(|| format!("configuring output as {lua}"))?;
+                // hyprctl reports a refused request on stdout with a zero exit
+                // status, so `run` calls it success and the output silently
+                // keeps the compositor's defaults. The wording changes between
+                // releases: 0.56's Lua parser says "keyword can't work with
+                // non-legacy parsers. Use eval.", 0.57 says "unknown request".
+                // So anything but "ok" counts as refused, and the same rule is
+                // re-issued through `eval`, which the Lua parser accepts.
+                let parser = if reply.trim() != "ok" {
+                    let lua = layout.hyprland_lua();
+                    let eval = run("hyprctl", &["eval", &lua])
+                        .with_context(|| format!("configuring output as {lua}"))?;
+                    if eval.trim() == "ok" {
                         HyprParser::Lua
                     } else {
-                        let trimmed = reply.trim();
-                        if !trimmed.is_empty() && trimmed != "ok" {
-                            tracing::warn!("hyprctl keyword monitor {spec} replied {trimmed:?}");
-                        }
+                        tracing::warn!(
+                            "Hyprland applied no monitor rule: `keyword` said {:?}, \
+                             `eval` said {:?}",
+                            reply.trim(),
+                            eval.trim()
+                        );
                         HyprParser::Legacy
-                    };
+                    }
+                } else {
+                    HyprParser::Legacy
+                };
                 output.parser = parser;
 
                 restore_hyprland_monitor_state(&saved_states, name, parser)
@@ -503,22 +489,22 @@ impl VirtualOutput {
     /// Issue the mode rule once. Hyprland can refuse on stdout with a zero
     /// exit status, so the reply is checked as well as the exit code.
     fn issue_mode(&self, width: u32, height: u32) -> Result<()> {
-        let (x, y) = self.position;
-        let refresh = self.refresh;
-        let scale = self.scale;
-        let name = &self.name;
+        let layout = Layout {
+            name: self.name.clone(),
+            mode: (width, height),
+            refresh: self.refresh,
+            position: self.position,
+            scale: self.scale,
+            transform: self.transform,
+        };
         let reply = match self.parser {
             HyprParser::Legacy => {
-                let spec = format!("{name},{width}x{height}@{refresh},{x}x{y},{scale}");
+                let spec = layout.hyprland_rule();
                 run("hyprctl", &["keyword", "monitor", &spec])
                     .with_context(|| format!("resizing output as {spec}"))?
             }
             HyprParser::Lua => {
-                let lua = format!(
-                    "hl.monitor({{ output = {}, mode = \"{width}x{height}@{refresh}\", \
-                     position = \"{x}x{y}\", scale = {scale} }})",
-                    lua_string(name)
-                );
+                let lua = layout.hyprland_lua();
                 run("hyprctl", &["eval", &lua])
                     .with_context(|| format!("resizing output as {lua}"))?
             }

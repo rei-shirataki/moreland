@@ -5,6 +5,7 @@ package com.moreland.display
 import java.io.DataInputStream
 import java.io.EOFException
 import java.io.IOException
+import java.nio.ByteBuffer
 
 /**
  * Mirror of `crates/protocol`.
@@ -39,7 +40,7 @@ object Protocol {
     fun isTrustedPeer(uid: Int): Boolean = uid == SHELL_UID || uid == ROOT_UID
 
     private const val MAGIC = 0x4D524C44 // "MRLD"
-    const val VERSION = 4
+    const val VERSION = 5
 
     const val STREAM_HEADER_LEN = 16
     const val FRAME_HEADER_LEN = 16
@@ -132,12 +133,18 @@ object Protocol {
         }
     }
 
-    /** Tag byte introducing each device → host message. */
+    /**
+     * Tag byte introducing each device → host message, mirroring
+     * `crates/protocol/src/lib.rs` and upstream's tag registry.
+     */
     const val TAG_ACK = 0x01
     const val TAG_TOUCH = 0x02
-    const val TAG_ORIENTATION = 0x03
-    const val TAG_KEYFRAME = 0x04
-    const val TAG_INFO = 0x05
+    const val TAG_TIMING = 0x03
+    const val TAG_ORIENTATION = 0x04
+    const val TAG_KEYFRAME = 0x05
+    const val TAG_INFO = 0x06
+
+    const val TIMING_LEN = 24
 
     /** TCP port for direct (non-adb) connections; mirrors `protocol::DIRECT_PORT`. */
     const val DIRECT_PORT = 27184
@@ -185,6 +192,27 @@ object Protocol {
 
     /** Ask the host for a keyframe now; the decoder was rebuilt and has no reference. */
     fun encodeKeyframeRequest(): ByteArray = byteArrayOf(TAG_KEYFRAME.toByte())
+
+    /**
+     * Where one frame spent its time on this device, in microseconds. Each
+     * figure is a difference between two readings of the device's own clock.
+     */
+    fun encodeTiming(
+        ptsUs: Long,
+        queueWaitUs: Long,
+        decodeUs: Long,
+        displayWaitUs: Long,
+        renderIntervalUs: Long,
+    ): ByteArray {
+        val buf = ByteBuffer.allocate(1 + TIMING_LEN)
+        buf.put(TAG_TIMING.toByte())
+        buf.putLong(ptsUs)
+        buf.putInt(queueWaitUs.coerceIn(0, 0xffffffffL).toInt())
+        buf.putInt(decodeUs.coerceIn(0, 0xffffffffL).toInt())
+        buf.putInt(displayWaitUs.coerceIn(0, 0xffffffffL).toInt())
+        buf.putInt(renderIntervalUs.coerceIn(0, 0xffffffffL).toInt())
+        return buf.array()
+    }
 
     /** Tell the host the display is now `width` x `height` (it was rotated). */
     fun encodeOrientation(width: Int, height: Int): ByteArray = byteArrayOf(
