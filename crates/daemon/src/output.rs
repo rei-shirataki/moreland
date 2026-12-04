@@ -136,15 +136,18 @@ fn run(program: &str, args: &[&str]) -> Result<String> {
 /// Whether `wlr-randr` lists an output by this exact name.
 ///
 /// It prints each output name at the start of a line and indents that output's
-/// properties beneath it, so the first token of a line is the name. Comparing
-/// the token rather than a prefix keeps `HEADLESS-1` from matching
+/// properties beneath it, so only non-indented lines carry output names.
+/// Comparing the token rather than a prefix keeps `HEADLESS-1` from matching
 /// `HEADLESS-10`.
+fn parse_labwc_output_exists(out: &str, name: &str) -> bool {
+    out.lines().any(|line| {
+        !line.starts_with(char::is_whitespace) && line.split_whitespace().next() == Some(name)
+    })
+}
+
 fn labwc_output_exists(name: &str) -> bool {
     run("wlr-randr", &[])
-        .map(|out| {
-            out.lines()
-                .any(|line| line.split_whitespace().next() == Some(name))
-        })
+        .map(|out| parse_labwc_output_exists(&out, name))
         .unwrap_or(false)
 }
 
@@ -389,7 +392,7 @@ impl VirtualOutput {
                          See docs/COMPATIBILITY.md."
                     );
                 }
-                return Ok(Self {
+                Ok(Self {
                     compositor,
                     name: name.to_string(),
                     borrowed: None,
@@ -397,7 +400,7 @@ impl VirtualOutput {
                     refresh,
                     position: (x, y),
                     scale,
-                });
+                })
             }
             Compositor::Hyprland => {
                 let saved_states =
@@ -458,6 +461,10 @@ impl VirtualOutput {
                         .with_context(|| format!("configuring output as {lua}"))?;
                     HyprParser::Lua
                 } else {
+                    let trimmed = reply.trim();
+                    if !trimmed.is_empty() && trimmed != "ok" {
+                        tracing::warn!("hyprctl keyword monitor {spec} replied {trimmed:?}");
+                    }
                     HyprParser::Legacy
                 };
                 output.parser = parser;
@@ -466,22 +473,15 @@ impl VirtualOutput {
                     .context("restoring Hyprland monitor state")?;
 
                 std::thread::sleep(std::time::Duration::from_millis(400));
-                return Ok(output);
+                Ok(output)
             }
             // Sway is UNTESTED and everything else is unsupported; both cases
             // report themselves.
-            other => other.ensure_supported()?,
+            other => {
+                other.ensure_supported()?;
+                unreachable!("ensure_supported only accepts Hyprland and labwc")
+            }
         }
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        Ok(Self {
-            compositor,
-            name: name.to_string(),
-            borrowed: None,
-            parser: HyprParser::Legacy,
-            refresh,
-            position: (x, y),
-            scale,
-        })
     }
 
     /// Whether this compositor and output can be resized at runtime.
@@ -547,8 +547,12 @@ impl VirtualOutput {
         match self.parser {
             HyprParser::Legacy => {
                 let spec = format!("{name},{width}x{height}@{refresh},{x}x{y},{scale}");
-                run("hyprctl", &["keyword", "monitor", &spec])
+                let reply = run("hyprctl", &["keyword", "monitor", &spec])
                     .with_context(|| format!("resizing output as {spec}"))?;
+                let trimmed = reply.trim();
+                if !trimmed.is_empty() && trimmed != "ok" {
+                    tracing::warn!("hyprctl keyword monitor {spec} replied {trimmed:?}");
+                }
             }
             HyprParser::Lua => {
                 let lua = format!(
@@ -688,5 +692,22 @@ mod tests {
     #[test]
     fn lua_string_escapes_quotes_and_backslashes() {
         assert_eq!(lua_string(r#"a"b\c"#), r#""a\"b\\c""#);
+    }
+
+    #[test]
+    fn labwc_output_parser_ignores_indented_properties_and_prefix_matches() {
+        let sample = "\
+eDP-1 \"Built-in\"
+  Enabled: yes
+  Modes:
+    1920x1080 px, 60.000000 Hz (preferred, current)
+HEADLESS-10 \"Virtual\"
+  Enabled: yes
+";
+        assert!(parse_labwc_output_exists(sample, "eDP-1"));
+        assert!(parse_labwc_output_exists(sample, "HEADLESS-10"));
+        assert!(!parse_labwc_output_exists(sample, "HEADLESS-1"));
+        assert!(!parse_labwc_output_exists(sample, "Enabled:"));
+        assert!(!parse_labwc_output_exists(sample, "Modes:"));
     }
 }

@@ -297,14 +297,19 @@ mod tests {
 
     #[test]
     fn tells_wireless_serials_from_usb() {
-        assert!(is_wireless("adb-V4QBB20507200467-4Rxq8Y._adb-tls-connect._tcp"));
+        assert!(is_wireless(
+            "adb-V4QBB20507200467-4Rxq8Y._adb-tls-connect._tcp"
+        ));
         assert!(is_wireless("192.168.0.5:5555"));
         assert!(!is_wireless("V4QBB20507200467"));
     }
 
     #[test]
     fn parses_rotation_numeric_and_symbolic() {
-        assert_eq!(parse_rotation("    mCurRotation=0 mOriginalRotation=1\n"), Some(0));
+        assert_eq!(
+            parse_rotation("    mCurRotation=0 mOriginalRotation=1\n"),
+            Some(0)
+        );
         assert_eq!(parse_rotation("mCurRotation=1 x"), Some(1));
         assert_eq!(parse_rotation("mCurRotation=ROTATION_90 x"), Some(1));
         assert_eq!(parse_rotation("mCurRotation=ROTATION_270"), Some(3));

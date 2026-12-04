@@ -78,23 +78,39 @@ impl DeviceTracker {
     /// message has started it is read whole.
     pub fn next_update(&mut self, wait: Duration) -> Result<Option<Vec<Device>>> {
         self.stream.set_read_timeout(Some(wait))?;
-        match self.stream.peek(&mut [0u8; 1]) {
-            Ok(0) => bail!("the ADB server closed the device tracker"),
-            Ok(_) => {}
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Ok(None)
+        loop {
+            match self.stream.peek(&mut [0u8; 1]) {
+                Ok(0) => bail!("the ADB server closed the device tracker"),
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Ok(None)
+                }
+                Err(e) => return Err(e).context("waiting for a device list update"),
             }
-            Err(e) => return Err(e).context("waiting for a device list update"),
         }
 
         self.stream.set_read_timeout(Some(MESSAGE_TIMEOUT))?;
         let payload = read_payload(&mut self.stream)?;
         Ok(Some(parse_devices(&payload)))
+    }
+
+    /// Wait up to `wait` for an update, then drain any additional updates
+    /// already queued on the socket so callers act on the latest state.
+    pub fn latest_update(&mut self, wait: Duration) -> Result<Option<Vec<Device>>> {
+        let mut latest = match self.next_update(wait)? {
+            Some(update) => update,
+            None => return Ok(None),
+        };
+        while let Some(newer) = self.next_update(Duration::from_millis(1))? {
+            latest = newer;
+        }
+        Ok(Some(latest))
     }
 }
 
@@ -216,5 +232,22 @@ mod tests {
         assert_eq!(server_addr_for(None), "127.0.0.1:5037");
         assert_eq!(server_addr_for(Some("5038")), "127.0.0.1:5038");
         assert_eq!(server_addr_for(Some("not-a-port")), "127.0.0.1:5037");
+    }
+
+    #[test]
+    fn latest_update_drains_queued_snapshots() {
+        let (mut tracker, mut server) = tracker_with_server();
+        for payload in ["OLD\tdevice\n", "MID\toffline\n", "NEW\tdevice\n"] {
+            write!(server, "{:04x}{}", payload.len(), payload).unwrap();
+        }
+        server.flush().unwrap();
+
+        let latest = tracker
+            .latest_update(Duration::from_millis(200))
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest[0].serial, "NEW");
+        assert!(latest[0].is_ready());
     }
 }
