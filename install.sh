@@ -72,19 +72,71 @@ else
     fi
 fi
 
+# Run adb with a bounded timeout, closed stdin, and file-backed stdout capture
+# (not a command-substitution pipe) so neither a hung adb daemon nor a detached
+# child holding stdout open can ever stall the install.
+adb_out=""
+run_adb() {
+    local secs="$1"
+    shift
+    local tmp rc=0
+    tmp="$(mktemp)"
+    if command -v timeout >/dev/null 2>&1; then
+        timeout -k 2 "$secs" adb "$@" </dev/null >"$tmp" 2>/dev/null || rc=$?
+    else
+        adb "$@" </dev/null >"$tmp" 2>/dev/null || rc=$?
+    fi
+    adb_out="$(cat "$tmp")"
+    rm -f "$tmp"
+    return "$rc"
+}
+
 # The APK is not built here: it needs the Android SDK, and a stale APK is
 # worse than an absent one.
 if command -v adb >/dev/null 2>&1; then
-    if adb shell pm list packages com.moreland.display 2>/dev/null \
-        | grep -q com.moreland.display; then
-        say "Tablet app is installed"
+    adb_status=0
+    run_adb 5 devices || adb_status=$?
+    adb_devices_out="$adb_out"
+    if [ "$adb_status" -eq 124 ] || [ "$adb_status" -eq 137 ]; then
+        warn "adb did not respond within 5s; skipping tablet app check"
+    elif [ "$adb_status" -ne 0 ]; then
+        warn "adb devices failed; skipping tablet app check"
     else
-        warn "Tablet app is NOT installed. Build and install it with:"
-        printf '    cd %s/android\n' "$REPO"
-        printf '    ANDROID_HOME=/opt/android-sdk ./gradlew assembleRelease\n'
-        printf '    adb install -r app/build/outputs/apk/release/app-release.apk\n'
-        printf '  If adb install is refused (MIUI), sideload from the tablet:\n'
-        printf '    adb push app/build/outputs/apk/release/app-release.apk /sdcard/Download/\n'
+        adb_devices=()
+        while IFS= read -r serial; do
+            [ -n "$serial" ] && adb_devices+=("$serial")
+        done < <(printf '%s\n' "$adb_devices_out" | awk 'NR>1 && $2=="device" {print $1}')
+
+        if [ "${#adb_devices[@]}" -eq 0 ]; then
+            warn "No authorized ADB device connected; skipping tablet app check"
+        else
+            app_installed=0
+            app_timed_out=0
+            for serial in "${adb_devices[@]}"; do
+                pkg_status=0
+                run_adb 5 -s "$serial" shell pm list packages com.moreland.display || pkg_status=$?
+                pkg_out="$adb_out"
+                if [ "$pkg_status" -eq 0 ] && [[ "$pkg_out" == *com.moreland.display* ]]; then
+                    app_installed=1
+                    break
+                elif [ "$pkg_status" -eq 124 ] || [ "$pkg_status" -eq 137 ]; then
+                    app_timed_out=1
+                fi
+            done
+
+            if [ "$app_installed" -eq 1 ]; then
+                say "Tablet app is installed"
+            elif [ "$app_timed_out" -eq 1 ]; then
+                warn "Timed out checking tablet app over ADB; skipping"
+            else
+                warn "Tablet app is NOT installed. Build and install it with:"
+                printf '    cd %s/android\n' "$REPO"
+                printf '    ANDROID_HOME=/opt/android-sdk ./gradlew assembleRelease\n'
+                printf '    adb install -r app/build/outputs/apk/release/app-release.apk\n'
+                printf '  If adb install is refused (MIUI), sideload from the tablet:\n'
+                printf '    adb push app/build/outputs/apk/release/app-release.apk /sdcard/Download/\n'
+            fi
+        fi
     fi
 else
     warn "adb not found on PATH; the daemon needs it at runtime"
