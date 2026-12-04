@@ -359,8 +359,9 @@ Use `--no-touch` if you do not want input forwarding or when leaving the tablet
 unattended. On multi-monitor setups, ensure compositor output mappings match your
 display topology.
 
-**Four `unsafe` blocks**, covering kernel buffer mappings (`shm`, `encoder`) and
-`/dev/uinput` ioctl structures (`touch`), each commented with its safety invariants.
+**Small, audited `unsafe` surface**, limited to kernel buffer mappings (`shm`,
+`encoder`), `/dev/uinput` ioctl structures (`touch`), and POSIX `getuid`/`flock`
+calls (`control`), each commented with its safety invariants.
 
 **Enabling USB debugging is the real security decision here**, and it is not
 specific to this project. An authorised ADB host has broad access to the device.

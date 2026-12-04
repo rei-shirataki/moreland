@@ -327,7 +327,7 @@ impl Encoder {
             // A tight coded-picture buffer forces bits to be spread evenly,
             // which is what keeps keyframe spikes bounded now that
             // intra-refresh is unavailable through gst-plugin-va.
-            .property("cpb-size", config.bitrate_kbps / 2)
+            .property("cpb-size", (config.bitrate_kbps / 2).max(1))
             .property("b-frames", 0u32)
             .property("ref-frames", 1u32)
             .property("key-int-max", config.keyframe_interval)
@@ -428,6 +428,9 @@ impl Encoder {
                     // `owned` is dropped here, closing the duplicate.
                     Some(&(_, base)) => base,
                     None => {
+                        // SAFETY: `owned` is a freshly duplicated, open DMA-BUF fd
+                        // whose ownership transfers to GstMemory; `size` comes from
+                        // the DMA-BUF's own inode metadata (or plane extent fallback).
                         let memory = unsafe {
                             self.allocator
                                 .alloc_dmabuf(owned, size)

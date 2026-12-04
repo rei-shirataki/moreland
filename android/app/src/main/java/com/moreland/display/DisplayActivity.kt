@@ -4,6 +4,7 @@ package com.moreland.display
 
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
 import android.net.wifi.WifiManager
@@ -29,6 +30,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var surfaceView: SurfaceView
     private lateinit var status: TextView
     private var stream: VideoStream? = null
+    private var currentSocketName: String? = null
     private var reportedSize: Pair<Int, Int>? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private val refreshStatusTask = Runnable { refreshStatus() }
@@ -36,13 +38,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Only worth holding when the host is reached over Wi-Fi; over USB the
-        // radio is irrelevant and the lock would just cost battery.
-        if (intent.getBooleanExtra(Protocol.WIRELESS_EXTRA, false)) {
-            wifiLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
-                ?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "moreland")
-                ?.apply { setReferenceCounted(false) }
-        }
+        configureWifiLock(intent.getBooleanExtra(Protocol.WIRELESS_EXTRA, false))
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.setBackgroundDrawableResource(android.R.color.black)
@@ -68,11 +64,46 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
         setContentView(root)
 
         val socketName = Protocol.socketName(intent.getStringExtra(Protocol.SOCKET_EXTRA))
+        currentSocketName = socketName
         stream = VideoStream(socketName).also { it.start() }
         surfaceView.holder.addCallback(this)
         @Suppress("ClickableViewAccessibility")
         surfaceView.setOnTouchListener { view, event -> forwardTouch(view, event) }
         goImmersive()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        configureWifiLock(intent.getBooleanExtra(Protocol.WIRELESS_EXTRA, false))
+
+        val socketName = Protocol.socketName(intent.getStringExtra(Protocol.SOCKET_EXTRA))
+        if (socketName != currentSocketName) {
+            stream?.stop()
+            currentSocketName = socketName
+            val next = VideoStream(socketName).also { it.start() }
+            stream = next
+            val holderSurface = surfaceView.holder.surface
+            if (holderSurface != null && holderSurface.isValid) {
+                next.setSurface(holderSurface)
+            }
+            reportedSize?.let { (w, h) -> next.reportDisplaySize(w, h) }
+        }
+    }
+
+    private fun configureWifiLock(wireless: Boolean) {
+        // Only worth holding when the host is reached over Wi-Fi; over USB the
+        // radio is irrelevant and the lock would just cost battery.
+        if (wireless) {
+            if (wifiLock == null) {
+                wifiLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
+                    ?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "moreland")
+                    ?.apply { setReferenceCounted(false) }
+            }
+        } else {
+            wifiLock?.takeIf { it.isHeld }?.release()
+            wifiLock = null
+        }
     }
 
     /**

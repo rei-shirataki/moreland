@@ -400,11 +400,15 @@ impl Capture {
         };
         let session = capture_manager.create_session(&source, options, &qh, ());
 
+        let deadline = Instant::now() + Duration::from_secs(5);
         while !state.session_done {
-            queue.blocking_dispatch(&mut state)?;
             if state.session_stopped {
                 bail!("capture session stopped during negotiation");
             }
+            if Instant::now() >= deadline {
+                bail!("timed out waiting for initial capture constraints");
+            }
+            dispatch_until(&mut queue, &mut state, deadline)?;
         }
 
         let dmabuf_global = if mode == BufferMode::Dmabuf {

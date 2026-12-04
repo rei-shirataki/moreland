@@ -105,8 +105,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
         }
 
         match flag.as_str() {
-            "--width" => width = Some(number(&flag, &value()?, 1, u32::from(u16::MAX))?),
-            "--height" => height = Some(number(&flag, &value()?, 1, u32::from(u16::MAX))?),
+            "--width" => width = Some(even_dimension(&flag, &value()?)?),
+            "--height" => height = Some(even_dimension(&flag, &value()?)?),
             "--max-width" => config.max_width = number(&flag, &value()?, 2, u32::MAX)?,
             "--native" => config.max_width = u32::MAX,
             "--fps" => {
@@ -172,6 +172,14 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
         once,
         seconds,
     }))
+}
+
+fn even_dimension(flag: &str, value: &str) -> Result<u32, String> {
+    let parsed = number(flag, value, 2, u32::from(u16::MAX))?;
+    if !parsed.is_multiple_of(2) {
+        return Err(format!("{flag}: {parsed} must be an even number (NV12)"));
+    }
+    Ok(parsed)
 }
 
 fn number<T>(flag: &str, value: &str, min: T, max: T) -> Result<T, String>
@@ -286,8 +294,9 @@ fn main() -> Result<()> {
 
     while !shutdown.load(Ordering::Relaxed) {
         // Short timeout: absence of an update is normal and just means the
-        // list still stands.
-        match tracker.next_update(Duration::from_millis(500)) {
+        // list still stands. Drain any queued updates so we act on the latest
+        // snapshot after a long session.
+        match tracker.latest_update(Duration::from_millis(500)) {
             Ok(Some(update)) => {
                 control.observe(&update);
                 devices = update;
@@ -464,6 +473,8 @@ mod tests {
             &["--fps"],
             &["--target-usage", "9"],
             &["--width", "70000", "--height", "1200"],
+            &["--width", "1921", "--height", "1200"],
+            &["--width", "1920", "--height", "1081"],
             &["--width", "1920"],
             &["--once=yes"],
             &["--output-name", "a,b"],
